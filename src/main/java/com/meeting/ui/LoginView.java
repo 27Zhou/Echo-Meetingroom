@@ -1,0 +1,370 @@
+package com.meeting.ui;
+
+import com.meeting.config.AppConfig;
+import com.meeting.dao.DbUtil;
+import com.meeting.dao.UserDao;
+import com.meeting.model.User;
+import javafx.application.Platform;
+import javafx.concurrent.Task;
+import javafx.geometry.Insets;
+import javafx.geometry.Pos;
+import javafx.scene.control.Button;
+import javafx.scene.control.Label;
+import javafx.scene.control.PasswordField;
+import javafx.scene.control.Separator;
+import javafx.scene.control.Tab;
+import javafx.scene.control.TabPane;
+import javafx.scene.control.TextField;
+import javafx.scene.layout.HBox;
+import javafx.scene.layout.Priority;
+import javafx.scene.layout.Region;
+import javafx.scene.layout.StackPane;
+import javafx.scene.layout.VBox;
+import javafx.scene.text.Font;
+import javafx.scene.text.FontWeight;
+
+import java.util.function.Consumer;
+
+/**
+ * 登录 / 注册界面（左侧品牌区 + 右侧 TabPane）。
+ * <p>
+ * 网络与数据库操作全部放在后台线程（{@link Task}），避免阻塞 JavaFX 应用线程。
+ */
+public class LoginView extends HBox {
+
+    private final UserDao userDao = new UserDao();
+    private final Consumer<User> onLoginSuccess;
+
+    /* 登录表单 */
+    private final TextField loginUsername = new TextField();
+    private final PasswordField loginPassword = new PasswordField();
+    private final Label loginMessage = new Label();
+
+    /* 注册表单 */
+    private final TextField regUsername = new TextField();
+    private final PasswordField regPassword = new PasswordField();
+    private final PasswordField regPassword2 = new PasswordField();
+    private final TextField regContact = new TextField();
+    private final Label regMessage = new Label();
+
+    /* 数据库状态 */
+    private final Label dbStatus = new Label("检测中…");
+
+    public LoginView(Consumer<User> onLoginSuccess) {
+        this.onLoginSuccess = onLoginSuccess;
+
+        getStyleClass().add("login-root");
+        setStyle("-fx-background-color: #f4f6fb;");
+
+        getChildren().addAll(buildBrandPane(), buildFormPane());
+        HBox.setHgrow(getChildren().get(0), Priority.NEVER);
+        HBox.setHgrow(getChildren().get(1), Priority.ALWAYS);
+
+        checkDatabaseAsync();
+    }
+
+    /* =========================================================
+     *  左侧品牌区
+     * ========================================================= */
+
+    private Region buildBrandPane() {
+        Label title = new Label(AppConfig.APP_NAME);
+        title.setFont(Font.font("System", FontWeight.BOLD, 30));
+        title.setStyle("-fx-text-fill: white;");
+
+        Label slogan = new Label(AppConfig.APP_SLOGAN);
+        slogan.setStyle("-fx-text-fill: rgba(255,255,255,0.85); -fx-font-size: 14px;");
+
+        Label version = new Label("v" + AppConfig.APP_VERSION + " · 期末实训");
+        version.setStyle("-fx-text-fill: rgba(255,255,255,0.6); -fx-font-size: 12px;");
+
+        Separator sp = new Separator();
+        sp.setMaxWidth(60);
+        sp.setStyle("-fx-background-color: rgba(255,255,255,0.5);");
+
+        dbStatus.setStyle("-fx-text-fill: rgba(255,255,255,0.85); -fx-font-size: 11px;");
+        dbStatus.setWrapText(true);
+        dbStatus.setMaxWidth(260);
+
+        Region spacer = new Region();
+        VBox.setVgrow(spacer, Priority.ALWAYS);
+
+        VBox box = new VBox(12, title, slogan, sp, spacer, version, dbStatus);
+        box.setAlignment(Pos.CENTER_LEFT);
+        box.setPadding(new Insets(48, 36, 36, 36));
+        box.setPrefWidth(330);
+        box.setMinWidth(300);
+        box.setStyle("-fx-background-color: linear-gradient(to bottom right, #4f7cf7, #2b4bd0);");
+
+        return box;
+    }
+
+    /* =========================================================
+     *  右侧表单区
+     * ========================================================= */
+
+    private Region buildFormPane() {
+        Tab loginTab = new Tab("登录", buildLoginForm());
+        loginTab.setClosable(false);
+
+        Tab registerTab = new Tab("注册", buildRegisterForm());
+        registerTab.setClosable(false);
+
+        TabPane tabPane = new TabPane(loginTab, registerTab);
+        tabPane.setTabMinWidth(88);
+        tabPane.setStyle("-fx-background-color: transparent;");
+
+        VBox wrapper = new VBox(tabPane);
+        wrapper.setAlignment(Pos.CENTER);
+        wrapper.setPadding(new Insets(40, 56, 40, 56));
+        wrapper.setMaxWidth(520);
+        VBox.setVgrow(tabPane, Priority.ALWAYS);
+
+        StackPane host = new StackPane(wrapper);
+        host.setAlignment(Pos.CENTER);
+        return host;
+    }
+
+    private Region buildLoginForm() {
+        loginUsername.setPromptText("请输入用户名，如 admin");
+        loginPassword.setPromptText("请输入密码");
+
+        styleField(loginUsername);
+        styleField(loginPassword);
+
+        loginMessage.setStyle("-fx-text-fill: #d93025; -fx-font-size: 12px;");
+        loginMessage.setWrapText(true);
+        loginMessage.setMinHeight(20);
+
+        Button loginBtn = new Button("登 录");
+        loginBtn.setMaxWidth(Double.MAX_VALUE);
+        stylePrimaryButton(loginBtn);
+        loginBtn.setOnAction(e -> doLogin());
+        loginPassword.setOnAction(e -> doLogin());
+        loginUsername.setOnAction(e -> loginPassword.requestFocus());
+
+        Label hint = new Label("测试账号：admin / 123456");
+        hint.setStyle("-fx-text-fill: #8a90a2; -fx-font-size: 12px;");
+
+        VBox box = new VBox(14,
+                label("用户名"), loginUsername,
+                label("密  码"), loginPassword,
+                loginMessage,
+                loginBtn,
+                hint);
+        box.setPadding(new Insets(28, 8, 8, 8));
+        return box;
+    }
+
+    private Region buildRegisterForm() {
+        regUsername.setPromptText("2-50 个字符，登录后不可修改");
+        regPassword.setPromptText("至少 6 位");
+        regPassword2.setPromptText("再次输入密码");
+        regContact.setPromptText("手机号或邮箱（选填）");
+
+        styleField(regUsername);
+        styleField(regPassword);
+        styleField(regPassword2);
+        styleField(regContact);
+
+        regMessage.setStyle("-fx-text-fill: #d93025; -fx-font-size: 12px;");
+        regMessage.setWrapText(true);
+        regMessage.setMinHeight(20);
+
+        Button registerBtn = new Button("注 册");
+        registerBtn.setMaxWidth(Double.MAX_VALUE);
+        stylePrimaryButton(registerBtn);
+        registerBtn.setOnAction(e -> doRegister());
+        regPassword2.setOnAction(e -> doRegister());
+
+        VBox box = new VBox(12,
+                label("用户名"), regUsername,
+                label("密  码"), regPassword,
+                label("确认密码"), regPassword2,
+                label("联系方式"), regContact,
+                regMessage,
+                registerBtn);
+        box.setPadding(new Insets(24, 8, 8, 8));
+        return box;
+    }
+
+    /* =========================================================
+     *  行为：登录
+     * ========================================================= */
+
+    private void doLogin() {
+        String username = loginUsername.getText().trim();
+        String password = loginPassword.getText();
+
+        if (username.isEmpty() || password.isEmpty()) {
+            setMessage(loginMessage, "请输入用户名和密码。", false);
+            return;
+        }
+
+        setMessage(loginMessage, "正在验证…", true);
+        Task<User> task = new Task<>() {
+            @Override
+            protected User call() throws Exception {
+                return userDao.login(username, password).orElse(null);
+            }
+        };
+
+        task.setOnSucceeded(e -> {
+            User user = task.getValue();
+            if (user == null) {
+                setMessage(loginMessage, "用户名或密码错误。", false);
+                loginPassword.clear();
+                loginPassword.requestFocus();
+            } else {
+                setMessage(loginMessage, "登录成功，正在进入…", true);
+                onLoginSuccess.accept(user);
+            }
+        });
+
+        task.setOnFailed(e -> {
+            Throwable ex = task.getException();
+            setMessage(loginMessage, "登录失败：" + rootMessage(ex), false);
+        });
+
+        runInBackground(task);
+    }
+
+    /* =========================================================
+     *  行为：注册
+     * ========================================================= */
+
+    private void doRegister() {
+        String username = regUsername.getText().trim();
+        String pwd1 = regPassword.getText();
+        String pwd2 = regPassword2.getText();
+        String contact = regContact.getText().trim();
+
+        if (username.length() < 2 || username.length() > 50) {
+            setMessage(regMessage, "用户名长度需在 2-50 个字符之间。", false);
+            return;
+        }
+        if (pwd1.length() < 6) {
+            setMessage(regMessage, "密码至少 6 位。", false);
+            return;
+        }
+        if (!pwd1.equals(pwd2)) {
+            setMessage(regMessage, "两次输入的密码不一致。", false);
+            return;
+        }
+
+        setMessage(regMessage, "正在注册…", true);
+        Task<Boolean> task = new Task<>() {
+            @Override
+            protected Boolean call() throws Exception {
+                return userDao.register(username, pwd1, contact);
+            }
+        };
+
+        task.setOnSucceeded(e -> {
+            if (Boolean.TRUE.equals(task.getValue())) {
+                setMessage(regMessage, "注册成功，请前往「登录」页签登录。", true);
+                loginUsername.setText(username);
+                loginPassword.clear();
+                regUsername.clear();
+                regPassword.clear();
+                regPassword2.clear();
+                regContact.clear();
+            } else {
+                setMessage(regMessage, "该用户名已被占用，请更换。", false);
+            }
+        });
+
+        task.setOnFailed(e -> setMessage(regMessage, "注册失败：" + rootMessage(task.getException()), false));
+
+        runInBackground(task);
+    }
+
+    /* =========================================================
+     *  数据库连通性检测
+     * ========================================================= */
+
+    private void checkDatabaseAsync() {
+        Task<String> task = new Task<>() {
+            @Override
+            protected String call() {
+                return DbUtil.statusMessage();
+            }
+        };
+        task.setOnSucceeded(e -> {
+            String msg = task.getValue();
+            dbStatus.setText(msg);
+            dbStatus.setStyle(DbUtil.isAvailable()
+                    ? "-fx-text-fill: #b6f0c0; -fx-font-size: 11px;"
+                    : "-fx-text-fill: #ffd0cc; -fx-font-size: 11px;");
+        });
+        task.setOnFailed(e -> dbStatus.setText("数据库状态未知"));
+        runInBackground(task);
+    }
+
+    /** 重新检测（供外部在数据库启动后调用）。 */
+    public void refreshDbStatus() {
+        checkDatabaseAsync();
+    }
+
+    /* =========================================================
+     *  小工具
+     * ========================================================= */
+
+    private void runInBackground(Task<?> task) {
+        Thread t = new Thread(task, "login-task");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void setMessage(Label label, String text, boolean success) {
+        label.setText(text);
+        label.setStyle(success
+                ? "-fx-text-fill: #1e7e34; -fx-font-size: 12px;"
+                : "-fx-text-fill: #d93025; -fx-font-size: 12px;");
+    }
+
+    private Label label(String text) {
+        Label l = new Label(text);
+        l.setStyle("-fx-text-fill: #4a5064; -fx-font-size: 12px; -fx-font-weight: bold;");
+        return l;
+    }
+
+    private void styleField(TextField field) {
+        field.setPrefHeight(38);
+        field.setStyle("-fx-background-color: white;"
+                + "-fx-border-color: #d7dbe6;"
+                + "-fx-border-radius: 6;"
+                + "-fx-background-radius: 6;"
+                + "-fx-padding: 0 12 0 12;"
+                + "-fx-font-size: 13px;");
+    }
+
+    private void stylePrimaryButton(Button btn) {
+        btn.setPrefHeight(40);
+        btn.setStyle("-fx-background-color: #4f7cf7;"
+                + "-fx-text-fill: white;"
+                + "-fx-font-size: 14px;"
+                + "-fx-font-weight: bold;"
+                + "-fx-background-radius: 6;"
+                + "-fx-cursor: hand;");
+        btn.setOnMouseEntered(e -> btn.setStyle(btn.getStyle().replace("#4f7cf7", "#3f6ae6")));
+        btn.setOnMouseExited(e -> btn.setStyle(btn.getStyle().replace("#3f6ae6", "#4f7cf7")));
+    }
+
+    private String rootMessage(Throwable ex) {
+        if (ex == null) {
+            return "未知错误";
+        }
+        Throwable cur = ex;
+        while (cur.getCause() != null && cur.getCause() != cur) {
+            cur = cur.getCause();
+        }
+        String msg = cur.getMessage();
+        return (msg == null || msg.isBlank()) ? cur.getClass().getSimpleName() : msg;
+    }
+
+    /** 应用启动时把焦点放到用户名输入框。 */
+    public void focusFirstField() {
+        Platform.runLater(loginUsername::requestFocus);
+    }
+}

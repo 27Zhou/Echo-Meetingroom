@@ -1,0 +1,55 @@
+# ---------- 构建产物 ----------
+target/
+build/
+out/
+bin/
+*.class
+*.jar
+!.mvn/wrapper/maven-wrapper.jar
+
+# ---------- 运行期大文件（禁止入库） ----------
+data/
+tools/
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.flv
+*.wav
+*.mp3
+*.m4a
+*.aac
+*.flac
+*.bin
+*.pt
+*.onnx
+*.gguf
+
+# ---------- 日志与临时文件 ----------
+logs/
+*.log
+*.tmp
+*.bak
+hs_err_pid*.log
+replay_pid*.log
+
+# ---------- IDE / 编辑器 ----------
+.vscode/
+.idea/
+*.iml
+*.ipr
+*.iws
+.classpath
+.project
+.settings/
+.factorypath
+
+# ---------- 操作系统 ----------
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---------- 敏感信息 ----------
+*.env
+.env
+application-local.properties

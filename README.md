@@ -160,9 +160,6 @@ mvn -o javafx:run
 EchoMeetingRoom/
 ├── pom.xml                       # 依赖与 javafx-maven-plugin
 ├── sql/init.sql                  # 建库建表 + 测试账号
-├── docs/                         # 项目管理留痕
-│   ├── weekly_meeting_01.md      # 第 1 次小组启动会暨周例会记录
-│   └── project_plan.md           # 7 天进度计划（WBS / 甘特图 / PERT）
 ├── src/main/java/com/meeting/
 │   ├── MainApp.java              # 应用入口（登录 → 主界面切换）
 │   ├── config/AppConfig.java     # 集中配置：数据库 / FFmpeg / Whisper
@@ -173,6 +170,7 @@ EchoMeetingRoom/
 │   └── ui/
 │       ├── LoginView.java        # 登录 + 注册双 Tab
 │       └── DashboardView.java    # 主界面框架（顶部用户栏 + 功能 Tab）
+├── docs/                         # 项目管理文档（仅本地，已被 .gitignore 排除）
 └── data/                         # 运行期产物（videos/audio/summaries，已忽略）
 ```
 
@@ -189,13 +187,102 @@ data/tmp/         临时文件
 
 ## 六、团队协作规范
 
-### 6.1 首次拉取
+### 6.0 队友首次初始化（照着复制粘贴即可）
+
+> 三人小组：[成员A] 已把骨架推到 `main` 与 `dev`，两位队友按下面 6 步走一遍。
+> **全程约 5 分钟**，中途不要跳过验证步骤。
+
+#### 第 1 步：确认本机环境（缺一不可）
+
+```bash
+java -version     # 必须是 17.x
+mvn -version      # Java version 也要是 17.x
+```
+
+> `ffmpeg` 第 2 天才需要，现在没装不影响。
+
+#### 第 2 步：配置 Git 身份（首次使用 Git 才需要）
+
+```bash
+git config --global user.name "你的名字"
+git config --global user.email "你的邮箱"
+```
+
+#### 第 3 步：克隆仓库
 
 ```bash
 git clone https://github.com/27Zhou/Echo-Meetingroom.git
 cd Echo-Meetingroom
-mvn -o clean compile        # 先确认能编译再开始写代码
 ```
+
+#### 第 4 步：切到集成分支 `dev`（**不要直接在 main 上开发**）
+
+```bash
+git checkout dev
+git branch -vv      # 确认输出里有 * dev  [origin/dev]
+```
+
+#### 第 5 步：编译验证（证明环境 OK）
+
+```bash
+mvn -o clean compile
+```
+
+- 输出 `BUILD SUCCESS` → 通过。
+- 报 `release version 17 not supported` → 你的 Maven 用的是旧 JDK，设 `JAVA_HOME` 指向 JDK 17。
+- 报下载失败 → 去掉 `-o`，联网跑一次 `mvn clean compile` 拉依赖。
+
+#### 第 6 步：初始化数据库并启动
+
+```bash
+# 6.1 导入表结构（会建 meeting_lite 库 + users/meetings 两张表 + admin 账号）
+mysql -u root -p < sql/init.sql
+
+# 6.2 如数据库密码不是 123456，用环境变量覆盖（不改代码）
+export ECHO_DB_PASSWORD="你的密码"
+
+# 6.3 启动
+mvn javafx:run
+```
+
+**验收标准**：窗口弹出 → 左上角显示「数据库已连接」→ 用 `admin / 123456` 登录 → 进入主界面看到顶部用户栏和两个 Tab。
+
+#### 第 7 步：开自己的功能分支，开始干活
+
+```bash
+git checkout -b feature/record-ffmpeg     # 换成你的模块名
+```
+
+| 成员 | 建议分支名 |
+| --- | --- |
+| [成员A] | `feature/member-vip` |
+| [成员B] | `feature/record-ffmpeg`、`feature/meeting-room` |
+| [成员C] | `feature/whisper-transcribe`、`feature/summary-query` |
+
+### 6.1 日常同步（每天开工前跑）
+
+```bash
+# 1. 切回 dev 拉最新
+git checkout dev
+git pull --rebase origin dev
+
+# 2. 回到自己的功能分支，把 dev 的新提交合并进来
+git checkout feature/你的分支
+git rebase dev
+
+# 3. 有冲突就解决后：git add <文件> && git rebase --continue
+```
+
+**收工前必须推送**：
+
+```bash
+git add .
+git commit -m "feat(scope): 简述"
+git push -u origin feature/你的分支
+```
+
+> 首次 `git push` 需要 GitHub 账号认证（HTTPS 会弹用户名 + Personal Access Token，
+> SSH 需先把公钥加到 GitHub）。**遇到认证问题直接在群里问，别自己瞎试。**
 
 ### 6.2 分支模型（简化 Git Flow）
 
@@ -205,6 +292,14 @@ mvn -o clean compile        # 先确认能编译再开始写代码
 | `dev` | 日常集成分支 | 全员 |
 | `feature/xxx` | 单个功能开发 | 各自成员 |
 | `fix/xxx` | 缺陷修复 | 各自成员 |
+
+**三人分工速览**（详细 WBS、甘特图与关键路径见本地 `docs/project_plan.md`）
+
+| 成员 | 负责模块 | 主要交付物 |
+| --- | --- | --- |
+| [成员A] | 架构 / 数据库 / 会员 | 骨架、`sql/init.sql`、会员模块、答辩 PPT |
+| [成员B] | 音视频 / 录制界面 | `FfmpegService`、`RecordView`、`MeetingRoomView` |
+| [成员C] | 转写 / 纪要 / 查询 | `WhisperService`、`SummaryService`、`MeetingQueryView` |
 
 ### 6.3 开一个新功能的标准流程
 
@@ -277,13 +372,13 @@ git rebase --continue
 | 12-11（D1） | 立项、骨架跑通 | 本项目骨架 + 登录链路 + 项目管理文档 |
 | 12-12（D2） | 录制与音频抽取 | FFmpeg 录屏 + WAV 抽取 |
 | 12-13（D3） | 语音转写 | Whisper 接入，生成转写文本 |
-| 12-14（D4） | 纪要生成与查询 | 纪要整理 + 会议概要检索 |
-| 12-15（D5） | 屏幕共享与会员 | 会议房间 / 屏幕共享 / 会员充值 |
+| 12-14（D4） | 录制界面 + 纪要生成 | 录制管理界面 + 纪要文本 |
+| 12-15（D5） | 查询 + 屏幕共享 + 会员 | 纪要检索导出、会议房间、会员状态 |
 | 12-16（D6） | 联调与修复 | 端到端跑通，缺陷清零 |
 | 12-17（D7） | 提测与演练 | 演示脚本 + 答辩 PPT 初稿 |
 | 12-18 | 答辩 | 现场演示 + 答辩材料 |
 
-详细任务分解见 [`docs/project_plan.md`](docs/project_plan.md)。
+详细任务分解见 `docs/project_plan.md`（本地文件，未纳入版本控制）。
 
 ---
 

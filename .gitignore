@@ -44,6 +44,9 @@ replay_pid*.log
 .settings/
 .factorypath
 
+# ---------- 项目管理文档（仅存本地，不上传） ----------
+docs/
+
 # ---------- 操作系统 ----------
 .DS_Store
 Thumbs.db

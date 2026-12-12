@@ -11,10 +11,10 @@ EchoMeetingRoom 面向中小型团队/个人，提供「录制 → 转写 → �
 
 | 模块 | 说明 |
 | --- | --- |
-| 用户与会员 | 注册 / 登录 / 会员有效期 / 充值（占位） |
+| 用户与会员 | 注册（普通/月/季/年可选）/ 登录 / 会员有效期 / 模拟充值写库 |
 | 在线会议与屏幕共享 | 本地会议房间、屏幕共享、摄像头预览 |
 | 录制与音频抽取 | FFmpeg 录制屏幕并抽出 16 kHz 单声道 WAV |
-| 语音转写 | Whisper（本地 whisper.cpp 或兼容 OpenAI 的 API） |
+| 语音转写 | Whisper（**默认走 OpenAI 兼容 API**，本地 whisper.cpp 可选） |
 | 会议纪要 | 转写整理为结构化纪要，支持导出 |
 | 会议概要查询 | 按时间/标题/关键词检索历史会议与纪要 |
 
@@ -160,27 +160,47 @@ mvn -o javafx:run
 EchoMeetingRoom/
 ├── pom.xml                       # 依赖与 javafx-maven-plugin
 ├── sql/init.sql                  # 建库建表 + 测试账号
+├── run-with-windows-camera.sh    # WSL 下调用 Windows 摄像头启动脚本（自动探测设备名）
 ├── src/main/java/com/meeting/
-│   ├── MainApp.java              # 应用入口（登录 → 主界面切换）
-│   ├── config/AppConfig.java     # 集中配置：数据库 / FFmpeg / Whisper
+│   ├── MainApp.java              # 应用入口（登录 → 主界面 → 会议室切换、窗口关闭兜底）
+│   ├── config/AppConfig.java     # 集中配置：数据库 / FFmpeg / 采集设备 / Whisper
 │   ├── dao/
 │   │   ├── DbUtil.java           # JDBC 连接工具
-│   │   └── UserDao.java          # 登录 / 注册 / 查询
-│   ├── model/User.java           # 用户实体
+│   │   └── UserDao.java          # 登录 / 注册 / 会员充值
+│   ├── model/User.java           # 用户实体（含会员状态判定）
+│   ├── service/
+│   │   └── FfmpegService.java    # FFmpeg 采集封装（摄像头+麦克风 → MP4 + WAV）
 │   └── ui/
-│       ├── LoginView.java        # 登录 + 注册双 Tab
-│       └── DashboardView.java    # 主界面框架（顶部用户栏 + 功能 Tab）
+│       ├── LoginView.java        # 登录 + 注册双 Tab（含用户类型/会员套餐）
+│       ├── DashboardView.java    # Zoom 风格主大厅（开会/加入/充值/纪要入口）
+│       └── MeetingRoomView.java  # Zoom 风格会议室（倒计时/屏幕共享/录制/聊天）
 └── data/                         # 运行期产物（videos/audio/summaries，已忽略）
 ```
 
 **运行期目录**（首次启动自动创建，均被 `.gitignore` 排除）：
 
 ```
-data/videos/      录制的视频
-data/audio/       抽取的音频
+data/videos/      录制的 MP4（含 AAC 音轨，播放器可直接听声音）
+data/audio/       16 kHz 单声道 WAV（供 Whisper 转写）
 data/summaries/   导出的纪要
 data/tmp/         临时文件
 ```
+
+### 5.1 关于 `run-with-windows-camera.sh`
+
+WSL 里跑 Java 时，`java.awt.Robot` 与 Linux 版 ffmpeg 都拿不到 Windows 的物理摄像头。
+这个脚本的做法是：
+
+1. 定位 Windows 侧的 `ffmpeg.exe`（`winget install Gyan.FFmpeg` 安装）
+2. 执行 `ffmpeg -list_devices true -f dshow -i dummy` 自动解析摄像头/麦克风名称
+3. 设置 `ECHO_FFMPEG` / `ECHO_CAMERA_DEVICE` / `ECHO_MIC_DEVICE` 后启动应用
+
+```bash
+./run-with-windows-camera.sh
+```
+
+> 脚本在 `tools/` 下没有依赖，直接放项目根目录便于双击运行；
+> 若不想提交它，可加入 `.gitignore`。
 
 ---
 

@@ -116,29 +116,215 @@ public final class AppConfig {
         return java.nio.file.Files.isExecutable(bundled) ? bundled.toString() : "ffprobe";
     }
 
+    /* ==================== 采集设备（摄像头 / 麦克风） ==================== */
+
+    /**
+     * 判断「实际执行采集的 FFmpeg」是否运行在 Windows 上。
+     * <p>
+     * 这是一个容易踩坑的点：在 WSL 里跑 Java（{@code os.name=Linux}），
+     * 但把 {@code ECHO_FFMPEG} 指向 {@code /mnt/c/.../ffmpeg.exe} 时，
+     * 真正采集设备的是 **Windows 侧的 dshow**，不是 Linux 的 v4l2。
+     * 因此不能只看 {@link #isWindows()}，必须还要看 ffmpeg 可执行文件本身。
+     */
+    public static boolean isWindowsFfmpeg() {
+        String exe = ffmpegPath().toLowerCase();
+        return exe.endsWith(".exe") || exe.contains("/mnt/c/") || exe.contains("\\windows\\");
+    }
+
+    /**
+     * 视频采集后端格式。
+     * <p>
+     * Windows（含 WSL 调用 windows ffmpeg.exe）用 {@code dshow}；
+     * Linux 原生用 {@code v4l2}；macOS 用 {@code avfoundation}。
+     */
+    public static String videoInputFormat() {
+        if (isWindowsFfmpeg()) {
+            return "dshow";
+        }
+        if (isMac()) {
+            return "avfoundation";
+        }
+        return "v4l2";
+    }
+
+    /** 音频采集后端格式（Windows 与视频同为 dshow）。 */
+    public static String audioInputFormat() {
+        if (isWindowsFfmpeg()) {
+            return "dshow";
+        }
+        if (isMac()) {
+            return "avfoundation";
+        }
+        return "alsa";
+    }
+
+    /**
+     * 摄像头设备名。
+     * <p>
+     * Windows 上必须是 {@code ffmpeg -list_devices true -f dshow -i dummy} 打印出的
+     * 完整名称，例如 {@code "Integrated Camera"}；Linux 上是 {@code /dev/video0}。
+     * <p>
+     * 可用环境变量 {@code ECHO_CAMERA_DEVICE} 覆盖，无需改代码。
+     */
+    public static String cameraDevice() {
+        String fallback;
+        if (isWindowsFfmpeg()) {
+            fallback = "Integrated Camera";
+        } else if (isMac()) {
+            fallback = "0";
+        } else {
+            fallback = "/dev/video0";
+        }
+        return env("ECHO_CAMERA_DEVICE", fallback);
+    }
+
+    /**
+     * 麦克风设备名。
+     * <p>
+     * Windows 上同样是 {@code -list_devices} 打印出的名称，例如
+     * {@code "Microphone (Realtek(R) Audio)"}；Linux 上是 {@code default} 或 {@code hw:0}。
+     * <p>
+     * 可用环境变量 {@code ECHO_MIC_DEVICE} 覆盖。
+     * <p>
+     * <b>重要</b>：如果把 {@code ECHO_MIC_DEVICE} 显式设为空字符串，
+     * 表示「本机没有麦克风，请只录摄像头」，此时返回空串而不会回落到默认值。
+     */
+    public static String micDevice() {
+        // 显式设置为空 → 明确表示无麦克风
+        String explicit = System.getenv("ECHO_MIC_DEVICE");
+        if (explicit != null && explicit.isBlank()) {
+            return "";
+        }
+
+        String fallback;
+        if (isWindowsFfmpeg()) {
+            fallback = "Microphone (Realtek(R) Audio)";
+        } else if (isMac()) {
+            fallback = ":0";
+        } else {
+            fallback = "default";
+        }
+        return env("ECHO_MIC_DEVICE", fallback);
+    }
+
+    /** 是否配置了可用的摄像头设备名（未配置时会议录制自动降级为仅麦克风/桌面）。 */
+    public static boolean hasCameraConfigured() {
+        String cam = cameraDevice();
+        return cam != null && !cam.isBlank();
+    }
+
+    /** 是否配置了可用的麦克风设备名。 */
+    public static boolean hasMicConfigured() {
+        String mic = micDevice();
+        return mic != null && !mic.isBlank();
+    }
+
+    /**
+     * 设备列举命令（排查设备名用）。
+     * <p>
+     * Windows: {@code ffmpeg -list_devices true -f dshow -i dummy}
+     * <p>
+     * 界面会把这条命令展示给用户，方便复制到终端里查找真实设备名。
+     */
+    public static String deviceListCommand() {
+        if (isWindowsFfmpeg()) {
+            return ffmpegPath() + " -list_devices true -f dshow -i dummy";
+        }
+        if (isMac()) {
+            return ffmpegPath() + " -f avfoundation -list_devices true -i \"\"";
+        }
+        return ffmpegPath() + " -f v4l2 -list_formats all -i " + cameraDevice();
+    }
+
+    /** macOS 判断。 */
+    public static boolean isMac() {
+        return System.getProperty("os.name", "").toLowerCase().contains("mac");
+    }
+
+    /**
+     * 判断当前是否处于「WSL 中调用 Windows ffmpeg」的跨系统场景。
+     */
+    public static boolean isCrossSystemFfmpeg() {
+        return !isWindows() && isWindowsFfmpeg();
+    }
+
+    /**
+     * 把本地（Linux/WSL）路径转换成 FFmpeg 可识别的路径。
+     * <p>
+     * 在 WSL 里调用 Windows 的 {@code ffmpeg.exe} 时，它不理解 {@code /home/zhou/...}
+     * 这种 Linux 路径，必须换成 {@code C:\...} 或 {@code \\wsl.localhost\...}。
+     * <p>
+     * 策略：优先用 {@code wslpath} 转换（WSL 自带），失败则退回 {@code \\wsl$\...} 形式。
+     * 原生 Windows 或原生 Linux 场景原样返回。
+     */
+    public static String toFfmpegPath(java.nio.file.Path path) {
+        String absolute = path.toAbsolutePath().normalize().toString();
+
+        // 原生 Windows：已经是 C:\... 形式
+        if (isWindows()) {
+            return absolute;
+        }
+
+        // 原生 Linux（ffmpeg 也是 Linux 版）：原样使用
+        if (!isWindowsFfmpeg()) {
+            return absolute;
+        }
+
+        // 跨系统：WSL 路径 → Windows 路径
+        try {
+            Process p = new ProcessBuilder("wslpath", "-w", absolute)
+                    .redirectErrorStream(true)
+                    .start();
+            try (java.io.BufferedReader r = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(p.getInputStream(),
+                            java.nio.charset.StandardCharsets.UTF_8))) {
+                String win = r.readLine();
+                p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS);
+                if (p.exitValue() == 0 && win != null && !win.isBlank()) {
+                    return win.trim();
+                }
+            }
+        } catch (Exception e) {
+            // 继续走兜底方案
+        }
+
+        // 兜底：\\wsl.localhost\<发行版>\<路径>（Windows 10 22H2 / 11 默认可用）
+        String distro = env("WSL_DISTRO_NAME", "Ubuntu");
+        String rel = absolute.replace('/', '\\');
+        return "\\\\wsl.localhost\\" + distro + rel;
+    }
+
     /* ==================== Whisper ==================== */
 
-    /** Whisper 运行模式。第一天只做开关占位，第 3 天起接入。 */
+    /** Whisper 运行模式。当前计划优先走 OpenAI 兼容 API，本地模型作为可选备用。 */
     public enum WhisperMode {
-        /** 本地 whisper.cpp / faster-whisper 可执行程序 */
+        /** 本地 whisper.cpp / faster-whisper 可执行程序（可选备用，需自行下载模型） */
         LOCAL,
-        /** 远程 HTTP API（OpenAI 兼容接口） */
+        /** 远程 HTTP API（OpenAI 兼容接口）—— 本项目默认走这条 */
         API,
         /** 关闭语音转写（只做录制） */
         OFF
     }
 
+    /**
+     * 转写通道默认走 API：7 天工期下本地大模型（下载 / 编译 / 显存）风险过高。
+     * 需要离线演示时用环境变量覆盖：ECHO_WHISPER_MODE=LOCAL
+     */
     public static WhisperMode whisperMode() {
-        String raw = env("ECHO_WHISPER_MODE", "LOCAL").trim().toUpperCase();
+        String raw = env("ECHO_WHISPER_MODE", "API").trim().toUpperCase();
         try {
             return WhisperMode.valueOf(raw);
         } catch (IllegalArgumentException e) {
-            return WhisperMode.LOCAL;
+            return WhisperMode.API;
         }
     }
 
     public static boolean isWhisperLocal() {
         return whisperMode() == WhisperMode.LOCAL;
+    }
+
+    public static boolean isWhisperApi() {
+        return whisperMode() == WhisperMode.API;
     }
 
     /** 本地模型文件（如 models/ggml-medium.bin），已被 .gitignore 排除。 */
@@ -147,9 +333,15 @@ public final class AppConfig {
                 .toAbsolutePath().normalize();
     }
 
-    /** whisper.cpp 可执行程序路径。 */
+    /**
+     * whisper.cpp 可执行程序路径。
+     * Windows 下必须带 .exe，否则 ProcessBuilder 报 "找不到文件"。
+     */
     public static String whisperBinaryPath() {
-        return env("ECHO_WHISPER_BIN", "tools/whisper/whisper-cli");
+        String defaultBin = isWindows()
+                ? "tools\\whisper\\whisper-cli.exe"
+                : "tools/whisper/whisper-cli";
+        return env("ECHO_WHISPER_BIN", defaultBin);
     }
 
     /** API 模式下的服务端地址与密钥。 */

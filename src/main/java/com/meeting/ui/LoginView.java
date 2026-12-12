@@ -1,7 +1,6 @@
 package com.meeting.ui;
 
 import com.meeting.config.AppConfig;
-import com.meeting.dao.DbUtil;
 import com.meeting.dao.UserDao;
 import com.meeting.model.User;
 import javafx.application.Platform;
@@ -9,8 +8,10 @@ import javafx.concurrent.Task;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.control.Button;
+import javafx.scene.control.ComboBox;
 import javafx.scene.control.Label;
 import javafx.scene.control.PasswordField;
+import javafx.scene.control.ScrollPane;
 import javafx.scene.control.Separator;
 import javafx.scene.control.Tab;
 import javafx.scene.control.TabPane;
@@ -23,6 +24,8 @@ import javafx.scene.layout.VBox;
 import javafx.scene.text.Font;
 import javafx.scene.text.FontWeight;
 
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.function.Consumer;
 
 /**
@@ -45,10 +48,39 @@ public class LoginView extends HBox {
     private final PasswordField regPassword = new PasswordField();
     private final PasswordField regPassword2 = new PasswordField();
     private final TextField regContact = new TextField();
+    private final ComboBox<AccountType> regUserType = new ComboBox<>();
+    private final Label regVipPreview = new Label();
     private final Label regMessage = new Label();
 
-    /* 数据库状态 */
-    private final Label dbStatus = new Label("检测中…");
+    /** 注册时可选的开户类型（与会员天数绑定）。 */
+    public enum AccountType {
+        NORMAL("普通用户", 0),
+        MONTH("月会员（30 天）", UserDao.PLAN_MONTH_DAYS),
+        QUARTER("季会员（90 天）", UserDao.PLAN_QUARTER_DAYS),
+        YEAR("年会员（120 天）", UserDao.PLAN_YEAR_DAYS);
+
+        private final String label;
+        private final int days;
+
+        AccountType(String label, int days) {
+            this.label = label;
+            this.days = days;
+        }
+
+        public int days() {
+            return days;
+        }
+
+        /** 普通用户存 NORMAL，其余均存 VIP。 */
+        public String dbUserType() {
+            return this == NORMAL ? User.TYPE_NORMAL : User.TYPE_VIP;
+        }
+
+        @Override
+        public String toString() {
+            return label;
+        }
+    }
 
     public LoginView(Consumer<User> onLoginSuccess) {
         this.onLoginSuccess = onLoginSuccess;
@@ -60,7 +92,6 @@ public class LoginView extends HBox {
         HBox.setHgrow(getChildren().get(0), Priority.NEVER);
         HBox.setHgrow(getChildren().get(1), Priority.ALWAYS);
 
-        checkDatabaseAsync();
     }
 
     /* =========================================================
@@ -82,14 +113,10 @@ public class LoginView extends HBox {
         sp.setMaxWidth(60);
         sp.setStyle("-fx-background-color: rgba(255,255,255,0.5);");
 
-        dbStatus.setStyle("-fx-text-fill: rgba(255,255,255,0.85); -fx-font-size: 11px;");
-        dbStatus.setWrapText(true);
-        dbStatus.setMaxWidth(260);
-
         Region spacer = new Region();
         VBox.setVgrow(spacer, Priority.ALWAYS);
 
-        VBox box = new VBox(12, title, slogan, sp, spacer, version, dbStatus);
+        VBox box = new VBox(12, title, slogan, sp, spacer, version);
         box.setAlignment(Pos.CENTER_LEFT);
         box.setPadding(new Insets(48, 36, 36, 36));
         box.setPrefWidth(330);
@@ -104,10 +131,10 @@ public class LoginView extends HBox {
      * ========================================================= */
 
     private Region buildFormPane() {
-        Tab loginTab = new Tab("登录", buildLoginForm());
+        Tab loginTab = new Tab("登录", wrapScrollable(buildLoginForm()));
         loginTab.setClosable(false);
 
-        Tab registerTab = new Tab("注册", buildRegisterForm());
+        Tab registerTab = new Tab("注册", wrapScrollable(buildRegisterForm()));
         registerTab.setClosable(false);
 
         TabPane tabPane = new TabPane(loginTab, registerTab);
@@ -116,13 +143,34 @@ public class LoginView extends HBox {
 
         VBox wrapper = new VBox(tabPane);
         wrapper.setAlignment(Pos.CENTER);
-        wrapper.setPadding(new Insets(40, 56, 40, 56));
-        wrapper.setMaxWidth(520);
+        wrapper.setPadding(new Insets(24, 40, 24, 40));
+        wrapper.setMaxWidth(560);
         VBox.setVgrow(tabPane, Priority.ALWAYS);
 
         StackPane host = new StackPane(wrapper);
         host.setAlignment(Pos.CENTER);
         return host;
+    }
+
+    /**
+     * 把表单包进透明 ScrollPane。
+     * <p>
+     * 目的：Windows 高 DPI 缩放（125% / 150%）或窗口高度不足时，
+     * 底部按钮不会被裁切，用户可以滚动到它并点击。
+     */
+    private ScrollPane wrapScrollable(Region form) {
+        ScrollPane scroll = new ScrollPane(form);
+        scroll.setFitToWidth(true);
+        scroll.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);
+        scroll.setVbarPolicy(ScrollPane.ScrollBarPolicy.AS_NEEDED);
+        scroll.setPannable(true);
+        // 透明背景 + 透明边框，避免出现灰色内嵌块
+        scroll.setStyle("-fx-background: transparent;"
+                + "-fx-background-color: transparent;"
+                + "-fx-border-color: transparent;"
+                + "-fx-padding: 0;");
+        scroll.setPadding(Insets.EMPTY);
+        return scroll;
     }
 
     private Region buildLoginForm() {
@@ -167,6 +215,23 @@ public class LoginView extends HBox {
         styleField(regPassword2);
         styleField(regContact);
 
+        // 用户类型下拉框：选择会员则自动算好到期时间
+        regUserType.getItems().setAll(AccountType.values());
+        regUserType.setValue(AccountType.NORMAL);
+        regUserType.setMaxWidth(Double.MAX_VALUE);
+        regUserType.setPrefHeight(38);
+        regUserType.setStyle("-fx-background-color: white;"
+                + "-fx-border-color: #d7dbe6;"
+                + "-fx-border-radius: 6;"
+                + "-fx-background-radius: 6;"
+                + "-fx-font-size: 13px;");
+        regUserType.valueProperty().addListener((obs, oldV, newV) -> refreshVipPreview());
+
+        regVipPreview.setStyle("-fx-text-fill: #1e7e34; -fx-font-size: 11px;");
+        regVipPreview.setWrapText(true);
+        regVipPreview.setMinHeight(18);
+        refreshVipPreview();
+
         regMessage.setStyle("-fx-text-fill: #d93025; -fx-font-size: 12px;");
         regMessage.setWrapText(true);
         regMessage.setMinHeight(20);
@@ -177,15 +242,34 @@ public class LoginView extends HBox {
         registerBtn.setOnAction(e -> doRegister());
         regPassword2.setOnAction(e -> doRegister());
 
-        VBox box = new VBox(12,
+        VBox box = new VBox(10,
                 label("用户名"), regUsername,
                 label("密  码"), regPassword,
                 label("确认密码"), regPassword2,
                 label("联系方式"), regContact,
+                label("用户类型 / 会员套餐"), regUserType,
+                regVipPreview,
                 regMessage,
                 registerBtn);
-        box.setPadding(new Insets(24, 8, 8, 8));
+        box.setPadding(new Insets(20, 8, 8, 8));
         return box;
+    }
+
+    /** 会员到期时间预览（选普通用户时隐藏提示）。 */
+    private void refreshVipPreview() {
+        AccountType type = regUserType.getValue();
+        if (type == null || type == AccountType.NORMAL) {
+            regVipPreview.setText("当前选择：普通用户，无会员有效期");
+            regVipPreview.setStyle("-fx-text-fill: #8a90a2; -fx-font-size: 11px;");
+            return;
+        }
+        LocalDateTime start = LocalDateTime.now();
+        LocalDateTime end = start.plusDays(type.days());
+        DateTimeFormatter fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
+        regVipPreview.setText("会员生效：" + start.format(fmt)
+                + "　到期：" + end.format(fmt)
+                + "（共 " + type.days() + " 天）");
+        regVipPreview.setStyle("-fx-text-fill: #1e7e34; -fx-font-size: 11px;");
     }
 
     /* =========================================================
@@ -253,22 +337,28 @@ public class LoginView extends HBox {
         }
 
         setMessage(regMessage, "正在注册…", true);
+        AccountType accountType = regUserType.getValue();
         Task<Boolean> task = new Task<>() {
             @Override
             protected Boolean call() throws Exception {
-                return userDao.register(username, pwd1, contact);
+                return userDao.register(username, pwd1, contact,
+                        accountType.dbUserType(), accountType.days());
             }
         };
 
         task.setOnSucceeded(e -> {
             if (Boolean.TRUE.equals(task.getValue())) {
-                setMessage(regMessage, "注册成功，请前往「登录」页签登录。", true);
+                String tip = accountType == AccountType.NORMAL
+                        ? "注册成功，请前往「登录」页签登录。"
+                        : "注册成功（" + accountType + "），请前往「登录」页签登录。";
+                setMessage(regMessage, tip, true);
                 loginUsername.setText(username);
                 loginPassword.clear();
                 regUsername.clear();
                 regPassword.clear();
                 regPassword2.clear();
                 regContact.clear();
+                regUserType.setValue(AccountType.NORMAL);
             } else {
                 setMessage(regMessage, "该用户名已被占用，请更换。", false);
             }
@@ -277,33 +367,6 @@ public class LoginView extends HBox {
         task.setOnFailed(e -> setMessage(regMessage, "注册失败：" + rootMessage(task.getException()), false));
 
         runInBackground(task);
-    }
-
-    /* =========================================================
-     *  数据库连通性检测
-     * ========================================================= */
-
-    private void checkDatabaseAsync() {
-        Task<String> task = new Task<>() {
-            @Override
-            protected String call() {
-                return DbUtil.statusMessage();
-            }
-        };
-        task.setOnSucceeded(e -> {
-            String msg = task.getValue();
-            dbStatus.setText(msg);
-            dbStatus.setStyle(DbUtil.isAvailable()
-                    ? "-fx-text-fill: #b6f0c0; -fx-font-size: 11px;"
-                    : "-fx-text-fill: #ffd0cc; -fx-font-size: 11px;");
-        });
-        task.setOnFailed(e -> dbStatus.setText("数据库状态未知"));
-        runInBackground(task);
-    }
-
-    /** 重新检测（供外部在数据库启动后调用）。 */
-    public void refreshDbStatus() {
-        checkDatabaseAsync();
     }
 
     /* =========================================================

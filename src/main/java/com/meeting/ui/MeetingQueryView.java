@@ -77,6 +77,7 @@ public class MeetingQueryView extends BorderPane {
     private final Label detailSummaryFile = new Label("-");
     private final TextArea summaryArea = new TextArea();
     private final Label statusLabel = new Label("就绪");
+    private final Label actionHintLabel = new Label("请在左侧列表选择一条会议记录以查看详情与操作");
 
     /** 是否正在执行耗时任务（防止重复点击）。 */
     private boolean working = false;
@@ -111,18 +112,23 @@ public class MeetingQueryView extends BorderPane {
             }
         });
 
-        searchBtn = toolbarButton("🔍 搜索", "#4f7cf7", this::doSearch);
-        showAllBtn = toolbarButton("📋 显示全部", "#5b6178", () -> {
+        searchBtn = toolbarButton("🔍 搜索", "btn-blue", this::doSearch);
+        searchBtn.setTooltip(new Tooltip("按标题或纪要正文关键字筛选历史会议（回车快捷搜索）"));
+
+        showAllBtn = toolbarButton("📋 显示全部", "btn-slate", () -> {
             // 清掉关键字框，否则接着点「刷新」会按残留关键字重新过滤，
             // 界面上看起来就像「刷新把列表清空了」
             keywordField.clear();
             reload(null);
         });
-        refreshBtn = toolbarButton("🔄 刷新", "#5b6178", () -> reload(currentKeyword()));
+        showAllBtn.setTooltip(new Tooltip("清空关键字并显示全部可见会议记录"));
 
-        retranscribeBtn = toolbarButton("🎙 重新转写", "#7c5cf7", this::doRetranscribe);
-        exportBtn = toolbarButton("💾 导出纪要", "#2ea043", this::doExport);
-        openDirBtn = toolbarButton("📂 打开文件目录", "#ffb020", this::doOpenDirectory);
+        refreshBtn = toolbarButton("🔄 刷新", "btn-slate", () -> reload(currentKeyword()));
+        refreshBtn.setTooltip(new Tooltip("重新从数据库拉取最新会议列表"));
+
+        retranscribeBtn = toolbarButton("🎙 重新转写", "btn-purple", this::doRetranscribe);
+        exportBtn = toolbarButton("💾 导出纪要", "btn-green", this::doExport);
+        openDirBtn = toolbarButton("📂 打开文件目录", "btn-amber", this::doOpenDirectory);
 
         setDetailActionsEnabled(false);
 
@@ -136,12 +142,16 @@ public class MeetingQueryView extends BorderPane {
         HBox row1 = new HBox(8, keywordField, searchBtn, showAllBtn, refreshBtn,
                 spacer, busy, statusLabel);
         row1.setAlignment(Pos.CENTER_LEFT);
-        row1.setPadding(new Insets(0, 0, 8, 0));
+        row1.setPadding(new Insets(0, 0, 10, 0));
 
-        HBox row2 = new HBox(8, retranscribeBtn, exportBtn, openDirBtn);
+        actionHintLabel.setStyle("-fx-text-fill: #646c82; -fx-font-size: 12px;");
+        Region row2Spacer = new Region();
+        HBox.setHgrow(row2Spacer, Priority.ALWAYS);
+
+        HBox row2 = new HBox(8, retranscribeBtn, exportBtn, openDirBtn, row2Spacer, actionHintLabel);
         row2.setAlignment(Pos.CENTER_LEFT);
 
-        statusLabel.setStyle("-fx-text-fill: #8a90a2; -fx-font-size: 12px;");
+        statusLabel.setStyle("-fx-text-fill: #555d73; -fx-font-size: 12.5px;");
 
         VBox toolbar = new VBox(0, row1, row2);
         toolbar.setPadding(new Insets(14, 16, 14, 16));
@@ -154,15 +164,9 @@ public class MeetingQueryView extends BorderPane {
         return wrap;
     }
 
-    private Button toolbarButton(String text, String color, Runnable action) {
+    private Button toolbarButton(String text, String colorClass, Runnable action) {
         Button b = new Button(text);
-        b.setStyle("-fx-background-color: " + color + ";"
-                + "-fx-text-fill: white;"
-                + "-fx-font-size: 12px;"
-                + "-fx-font-weight: bold;"
-                + "-fx-background-radius: 6;"
-                + "-fx-cursor: hand;"
-                + "-fx-padding: 7 14 7 14;");
+        b.getStyleClass().addAll("toolbar-btn", colorClass);
         b.setOnAction(e -> action.run());
         return b;
     }
@@ -213,7 +217,7 @@ public class MeetingQueryView extends BorderPane {
                 titleCol, timeCol, durCol, mediaCol, transcCol));
         table.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY_FLEX_LAST_COLUMN);
         table.setPlaceholder(new Label("暂无会议记录\n完成一次「开启新会议 → 录制 → 停止」后即可在此查看"));
-        table.setStyle("-fx-font-size: 12px;");
+        table.setStyle("-fx-font-size: 13px;");
 
         Label head = sectionTitle("历史会议");
         VBox box = new VBox(10, head, table);
@@ -228,11 +232,11 @@ public class MeetingQueryView extends BorderPane {
     }
 
     private Region buildDetailPane() {
-        detailTitle.setFont(Font.font("System", FontWeight.BOLD, 16));
+        detailTitle.setFont(Font.font(null, FontWeight.BOLD, 18));
         detailTitle.setStyle("-fx-text-fill: #1f2437;");
         detailTitle.setWrapText(true);
 
-        VBox info = new VBox(6,
+        VBox info = new VBox(7,
                 kv("开始时间", detailTime),
                 kv("视频文件", detailVideo),
                 kv("音频文件", detailAudio),
@@ -241,17 +245,18 @@ public class MeetingQueryView extends BorderPane {
         summaryArea.setEditable(false);
         summaryArea.setWrapText(true);
         summaryArea.setPrefRowCount(16);
-        summaryArea.setStyle("-fx-font-family: 'Consolas', 'Menlo', monospace;"
-                + "-fx-font-size: 12px;"
+        summaryArea.setPromptText("选择左侧会议记录后，此处将展示完整会议纪要正文。");
+        summaryArea.setStyle("-fx-font-family: 'Consolas', 'WenQuanYi Micro Hei Mono', 'Noto Sans Mono', monospace;"
+                + "-fx-font-size: 13px;"
                 + "-fx-control-inner-background: #fafbfe;");
         VBox.setVgrow(summaryArea, Priority.ALWAYS);
 
         Label sumHead = new Label("纪要正文");
-        sumHead.setStyle("-fx-text-fill: #5b6178; -fx-font-size: 12px; -fx-font-weight: bold;");
+        sumHead.setStyle("-fx-text-fill: #4c5369; -fx-font-size: 13px; -fx-font-weight: bold;");
 
         VBox box = new VBox(10, detailTitle, new Separator(), info,
                 new Separator(), sumHead, summaryArea);
-        box.setPadding(new Insets(14, 16, 16, 16));
+        box.setPadding(new Insets(16, 18, 16, 18));
         box.setStyle("-fx-background-color: white;"
                 + "-fx-background-radius: 8;"
                 + "-fx-border-color: #e6e9f2;"
@@ -263,11 +268,11 @@ public class MeetingQueryView extends BorderPane {
 
     private Region kv(String key, Label value) {
         Label k = new Label(key);
-        k.setStyle("-fx-text-fill: #8a90a2; -fx-font-size: 12px;");
-        k.setMinWidth(68);
-        k.setPrefWidth(68);
+        k.setStyle("-fx-text-fill: #646c82; -fx-font-size: 12.5px;");
+        k.setMinWidth(72);
+        k.setPrefWidth(72);
 
-        value.setStyle("-fx-text-fill: #3c4257; -fx-font-size: 12px;");
+        value.setStyle("-fx-text-fill: #2c3245; -fx-font-size: 13px;");
         value.setWrapText(true);
 
         HBox row = new HBox(8, k, value);
@@ -279,7 +284,7 @@ public class MeetingQueryView extends BorderPane {
 
     private Label sectionTitle(String text) {
         Label l = new Label(text);
-        l.setFont(Font.font("System", FontWeight.BOLD, 14));
+        l.setFont(Font.font(null, FontWeight.BOLD, 15));
         l.setStyle("-fx-text-fill: #1f2437;");
         return l;
     }
@@ -407,14 +412,48 @@ public class MeetingQueryView extends BorderPane {
     }
 
     private void refreshDetailButtons(Meeting m) {
-        if (working || m == null) {
+        if (working) {
             setDetailActionsEnabled(false);
+            retranscribeBtn.setTooltip(new Tooltip("当前任务进行中，请稍候…"));
+            exportBtn.setTooltip(new Tooltip("当前任务进行中，请稍候…"));
+            openDirBtn.setTooltip(new Tooltip("当前任务进行中，请稍候…"));
+            actionHintLabel.setText("⏳ 正在处理当前操作，请稍候…");
+            return;
+        }
+        if (m == null) {
+            setDetailActionsEnabled(false);
+            retranscribeBtn.setTooltip(new Tooltip("请先在左侧选择一条会议记录"));
+            exportBtn.setTooltip(new Tooltip("请先在左侧选择一条会议记录"));
+            openDirBtn.setTooltip(new Tooltip("请先在左侧选择一条会议记录"));
+            actionHintLabel.setText("请在左侧选择一条会议记录，高亮按钮即可操作");
             return;
         }
         boolean hasMedia = existsRelative(m.getAudioPath()) || existsRelative(m.getVideoPath());
+        boolean hasTranscript = m.hasTranscript();
+
         retranscribeBtn.setDisable(!hasMedia);
-        exportBtn.setDisable(!m.hasTranscript());
-        openDirBtn.setDisable(!hasMedia && !m.hasTranscript());
+        exportBtn.setDisable(!hasTranscript);
+        openDirBtn.setDisable(!hasMedia && !hasTranscript);
+
+        retranscribeBtn.setTooltip(new Tooltip(hasMedia
+                ? "基于本地音频/视频重新调用转写并覆盖纪要"
+                : "该记录缺少本地音频或视频文件，无法重新转写"));
+        exportBtn.setTooltip(new Tooltip(hasTranscript
+                ? "将右侧纪要正文导出为 Markdown 文件到 data/summaries"
+                : "该会议尚未生成纪要文本，无法导出"));
+        openDirBtn.setTooltip(new Tooltip(hasMedia || hasTranscript
+                ? "在文件管理器中定位该会议的文件目录"
+                : "该记录暂无关联音视频或纪要文件"));
+
+        if (hasMedia && hasTranscript) {
+            actionHintLabel.setText("✓ 音视频与纪要均就绪 · 彩色高亮按钮均可点击");
+        } else if (hasMedia) {
+            actionHintLabel.setText("ℹ 已有录制文件，可点击紫色「重新转写」生成纪要（暂无纪要前导出按钮保持暗淡）");
+        } else if (hasTranscript) {
+            actionHintLabel.setText("✓ 已有会议纪要，可点击「导出纪要」（暂无音视频前转写按钮保持暗淡）");
+        } else {
+            actionHintLabel.setText("ℹ 该记录暂无本地媒体与纪要文件，操作按钮已置灰");
+        }
     }
 
     private Meeting selectedMeeting() {

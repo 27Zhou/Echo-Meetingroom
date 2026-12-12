@@ -28,8 +28,8 @@ public class MainApp extends Application {
      * 560 在高 DPI 下会把「注 册」按钮挤出视野，故调大到 660。
      */
     private static final double LOGIN_HEIGHT = 660;
-    private static final double DASHBOARD_WIDTH = 1100;
-    private static final double DASHBOARD_HEIGHT = 700;
+    private static final double DASHBOARD_WIDTH = 1140;
+    private static final double DASHBOARD_HEIGHT = 730;
 
     private Stage primaryStage;
     private Scene scene;
@@ -57,8 +57,8 @@ public class MainApp extends Application {
         showLogin();
 
         stage.setTitle(AppConfig.APP_NAME + " · " + AppConfig.APP_SLOGAN);
-        stage.setMinWidth(860);
-        stage.setMinHeight(520);
+        stage.setMinWidth(900);
+        stage.setMinHeight(580);
 
         // 用户点窗口右上角 × 关闭时：
         //   1. 先释放会议室资源（内部已改为不阻塞，耗时任务丢后台）；
@@ -192,9 +192,13 @@ public class MainApp extends Application {
     private void switchRoot(Parent root, double width, double height, boolean resizable) {
         if (scene == null) {
             scene = new Scene(root, width, height);
+            var css = MainApp.class.getResource("/styles/app.css");
+            if (css != null) {
+                scene.getStylesheets().add(css.toExternalForm());
+            }
             primaryStage.setScene(scene);
-            primaryStage.setMinWidth(860);
-            primaryStage.setMinHeight(520);
+            primaryStage.setMinWidth(900);
+            primaryStage.setMinHeight(580);
         } else {
             scene.setRoot(root);
         }

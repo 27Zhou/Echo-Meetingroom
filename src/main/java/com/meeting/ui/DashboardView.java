@@ -18,10 +18,12 @@ import javafx.scene.control.Separator;
 import javafx.scene.control.Tab;
 import javafx.scene.control.TabPane;
 import javafx.scene.control.TextField;
+import javafx.scene.control.Tooltip;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.Region;
+import javafx.scene.layout.StackPane;
 import javafx.scene.layout.VBox;
 import javafx.scene.text.Font;
 import javafx.scene.text.FontWeight;
@@ -97,11 +99,11 @@ public class DashboardView extends BorderPane {
 
     private Region buildHeader() {
         Label appName = new Label(AppConfig.APP_NAME);
-        appName.setFont(Font.font("System", FontWeight.BOLD, 17));
+        appName.setFont(Font.font(null, FontWeight.BOLD, 18));
         appName.setStyle("-fx-text-fill: #1f2437;");
 
         Label appVersion = new Label("v" + AppConfig.APP_VERSION);
-        appVersion.setStyle("-fx-text-fill: #9aa0b4; -fx-font-size: 11px;");
+        appVersion.setStyle("-fx-text-fill: #646c82; -fx-font-size: 12px;");
 
         VBox brand = new VBox(1, appName, appVersion);
         brand.setAlignment(Pos.CENTER_LEFT);
@@ -110,43 +112,28 @@ public class DashboardView extends BorderPane {
         HBox.setHgrow(spacer, Priority.ALWAYS);
 
         Label welcome = new Label("你好，" + currentUser.getUsername());
-        welcome.setStyle("-fx-text-fill: #1f2437; -fx-font-size: 13px; -fx-font-weight: bold;");
+        welcome.setStyle("-fx-text-fill: #1f2437; -fx-font-size: 14px; -fx-font-weight: bold;");
 
-        vipStatus.setStyle("-fx-text-fill: #6b7285; -fx-font-size: 11px;");
+        vipStatus.setStyle("-fx-text-fill: #555d73; -fx-font-size: 12px;");
 
         VBox userInfo = new VBox(2, welcome, vipStatus);
         userInfo.setAlignment(Pos.CENTER_RIGHT);
 
-        Button rechargeBtn = new Button("会员充值");
-        rechargeBtn.setStyle("-fx-background-color: #ffb020;"
-                + "-fx-text-fill: white;"
-                + "-fx-font-size: 12px;"
-                + "-fx-font-weight: bold;"
-                + "-fx-background-radius: 5;"
-                + "-fx-cursor: hand;"
-                + "-fx-padding: 6 14 6 14;");
+        Button rechargeBtn = new Button("💎 会员充值");
+        rechargeBtn.getStyleClass().add("btn-header-amber");
+        rechargeBtn.setTooltip(new Tooltip("选择月/季/年模拟套餐，立即延长会员有效期"));
         rechargeBtn.setOnAction(e -> showRechargeDialog());
 
         Button logoutBtn = new Button("退出登录");
-        logoutBtn.setStyle("-fx-background-color: transparent;"
-                + "-fx-border-color: #d7dbe6;"
-                + "-fx-border-radius: 5;"
-                + "-fx-text-fill: #4a5064;"
-                + "-fx-font-size: 12px;"
-                + "-fx-cursor: hand;"
-                + "-fx-padding: 5 12 5 12;");
+        logoutBtn.getStyleClass().add("btn-header-outline");
+        logoutBtn.setTooltip(new Tooltip("注销当前账号并返回登录页面"));
         logoutBtn.setOnAction(e -> onLogout.run());
 
         // 「关闭程序」：不依赖窗口右上角的 ×，
         // 避免某些环境（WSLg / 远程桌面）点 × 无响应时无法退出。
         Button quitBtn = new Button("关闭程序");
-        quitBtn.setStyle("-fx-background-color: transparent;"
-                + "-fx-border-color: #e8b4b4;"
-                + "-fx-border-radius: 5;"
-                + "-fx-text-fill: #c0453f;"
-                + "-fx-font-size: 12px;"
-                + "-fx-cursor: hand;"
-                + "-fx-padding: 5 12 5 12;");
+        quitBtn.getStyleClass().add("btn-header-danger");
+        quitBtn.setTooltip(new Tooltip("退出程序并清理后台进程"));
         quitBtn.setOnAction(e -> {
             if (onQuit != null) {
                 onQuit.run();
@@ -164,13 +151,13 @@ public class DashboardView extends BorderPane {
     }
 
     private String typeBadgeStyle(User user) {
-        String color = user.isAdmin() ? "#e2467a" : (user.isVipActive() ? "#ff9a02" : "#8a90a2");
-        return "-fx-background-color: " + color + "1a;"
+        String color = user.isAdmin() ? "#e2467a" : (user.isVipActive() ? "#e58900" : "#5e657a");
+        return "-fx-background-color: " + color + "1f;"
                 + "-fx-text-fill: " + color + ";"
-                + "-fx-font-size: 11px;"
+                + "-fx-font-size: 12px;"
                 + "-fx-font-weight: bold;"
                 + "-fx-background-radius: 10;"
-                + "-fx-padding: 3 10 3 10;";
+                + "-fx-padding: 4 12 4 12;";
     }
 
     /* =========================================================
@@ -187,7 +174,8 @@ public class DashboardView extends BorderPane {
         summaryTab.setClosable(false);
 
         mainTabs = new TabPane(meetingTab, summaryTab);
-        mainTabs.setTabMinWidth(150);
+        mainTabs.getStyleClass().add("light-tabs");
+        mainTabs.setTabMinWidth(168);
         mainTabs.setStyle("-fx-background-color: transparent;");
 
         // 切到「会议概要查询」页签时自动刷新列表
@@ -223,11 +211,11 @@ public class DashboardView extends BorderPane {
 
     private Region buildMeetingHome() {
         Label heading = new Label("开始一场会议");
-        heading.setFont(Font.font("System", FontWeight.BOLD, 22));
+        heading.setFont(Font.font(null, FontWeight.BOLD, 24));
         heading.setStyle("-fx-text-fill: #1f2437;");
 
-        Label subHeading = new Label("选择下方任一入口，顶部和下方可查看当前会员状态");
-        subHeading.setStyle("-fx-text-fill: #8a90a2; -fx-font-size: 13px;");
+        Label subHeading = new Label("点击下方任意功能入口进入会议室、管理会员或查询历史纪要");
+        subHeading.setStyle("-fx-text-fill: #5c647a; -fx-font-size: 13.5px;");
 
         VBox head = new VBox(4, heading, subHeading);
         head.setPadding(new Insets(0, 0, 18, 0));
@@ -249,10 +237,12 @@ public class DashboardView extends BorderPane {
         row2.setAlignment(Pos.TOP_LEFT);
 
         // 会员状态条（内容由 refreshUserArea 统一刷新，保证与顶部一致）
-        vipBar.setStyle("-fx-text-fill: #5b6178; -fx-font-size: 12px;"
-                + "-fx-background-color: #eef1f8;"
+        vipBar.setStyle("-fx-text-fill: #475069; -fx-font-size: 13px;"
+                + "-fx-background-color: #eef2fa;"
+                + "-fx-border-color: #dfe6f5;"
+                + "-fx-border-radius: 6;"
                 + "-fx-background-radius: 6;"
-                + "-fx-padding: 10 14 10 14;");
+                + "-fx-padding: 11 16 11 16;");
         vipBar.setMaxWidth(Double.MAX_VALUE);
         vipBar.setWrapText(true);
 
@@ -274,26 +264,32 @@ public class DashboardView extends BorderPane {
     private Region buildBigCard(String icon, String title, String desc,
                                 String color, Runnable action) {
         Label iconLabel = new Label(icon);
-        iconLabel.setStyle("-fx-font-size: 30px;");
+        iconLabel.setStyle("-fx-font-size: 26px;");
+
+        StackPane iconBadge = new StackPane(iconLabel);
+        iconBadge.setPrefSize(50, 50);
+        iconBadge.setMinSize(50, 50);
+        iconBadge.setStyle("-fx-background-color: " + color + "1a;"
+                + "-fx-background-radius: 12;");
 
         Label titleLabel = new Label(title);
-        titleLabel.setFont(Font.font("System", FontWeight.BOLD, 16));
+        titleLabel.setFont(Font.font(null, FontWeight.BOLD, 16.5));
         titleLabel.setStyle("-fx-text-fill: #1f2437;");
 
         Label descLabel = new Label(desc);
-        descLabel.setStyle("-fx-text-fill: #8a90a2; -fx-font-size: 12px;");
+        descLabel.setStyle("-fx-text-fill: #5f667a; -fx-font-size: 13px;");
         descLabel.setWrapText(true);
 
-        VBox textBox = new VBox(3, titleLabel, descLabel);
+        VBox textBox = new VBox(4, titleLabel, descLabel);
 
-        HBox inner = new HBox(14, iconLabel, textBox);
+        HBox inner = new HBox(14, iconBadge, textBox);
         inner.setAlignment(Pos.CENTER_LEFT);
-        inner.setPadding(new Insets(20, 22, 20, 22));
+        inner.setPadding(new Insets(18, 22, 18, 22));
 
         HBox card = new HBox(inner);
         card.setAlignment(Pos.CENTER_LEFT);
         card.setPrefWidth(430);
-        card.setPrefHeight(96);
+        card.setPrefHeight(100);
         String baseStyle = "-fx-background-color: white;"
                 + "-fx-background-radius: 10;"
                 + "-fx-border-color: #e6e9f2;"
@@ -442,8 +438,9 @@ public class DashboardView extends BorderPane {
         typeBadge.setText(currentUser.displayUserType());
         typeBadge.setStyle(typeBadgeStyle(currentUser));
         vipStatus.setText(currentUser.displayVipStatus());
-        vipBar.setText(currentUser.getUsername() + " · "
-                + currentUser.displayUserType() + " · " + currentUser.displayVipStatus());
+        vipBar.setText("当前账号：" + currentUser.getUsername() + " · "
+                + currentUser.displayUserType() + " · " + currentUser.displayVipStatus()
+                + "　｜　提示：点击「开启新会议」即可进行视频采集与纪要生成");
     }
 
     /** 会员充值弹窗：月 / 季 / 年三档，确认后直接写库。 */

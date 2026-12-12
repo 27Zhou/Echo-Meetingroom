@@ -22,6 +22,7 @@ import javafx.scene.control.Separator;
 import javafx.scene.control.Tab;
 import javafx.scene.control.TabPane;
 import javafx.scene.control.TextArea;
+import javafx.scene.control.Tooltip;
 import javafx.scene.image.ImageView;
 import javafx.scene.image.WritableImage;
 import javafx.scene.layout.BorderPane;
@@ -189,7 +190,9 @@ public class MeetingRoomView extends BorderPane {
     private final Label previewBadge = new Label();
 
     /* ---------- 录制 ---------- */
-    private FfmpegService.RecordingSession session;
+    private volatile FfmpegService.RecordingSession session;
+    private volatile boolean startingRecording = false;
+    private volatile boolean savingRecording = false;
     private Timeline recordClockTimeline;
     private int recordedSeconds = 0;
     private final Label recordBadge = new Label();
@@ -198,12 +201,13 @@ public class MeetingRoomView extends BorderPane {
     private final Label countdownLabel = new Label();
     private final Label memberCountLabel = new Label();
 
-    /* ---------- 底部按钮 ---------- */
+    /* ---------- 底部按钮与提示条 ---------- */
     private Button micBtn;
     private Button camBtn;
     private Button shareBtn;
     private Button recordBtn;
     private Button leaveBtn;
+    private final Label controlHintLabel = new Label();
 
     private boolean micOn = true;
     private boolean camOn = true;
@@ -235,7 +239,10 @@ public class MeetingRoomView extends BorderPane {
 
         appendChat("系统", "会议已开始，剩余 " + this.totalMinutes + " 分钟。");
 
-        Platform.runLater(this::updateCanvasPlaceholder);
+        Platform.runLater(() -> {
+            updateCanvasPlaceholder();
+            refreshControlBarVisuals();
+        });
 
         // 进入会议即开启摄像头预览（摄像头开关默认开启）
         if (camOn) {
@@ -249,13 +256,13 @@ public class MeetingRoomView extends BorderPane {
 
     private Region buildTopBar() {
         Label titleLabel = new Label(meetingTitle);
-        titleLabel.setFont(Font.font("System", FontWeight.BOLD, 16));
-        titleLabel.setStyle("-fx-text-fill: #f2f2f5;");
+        titleLabel.setFont(Font.font(null, FontWeight.BOLD, 17));
+        titleLabel.setStyle("-fx-text-fill: #f4f6fc;");
 
         Label meetingId = new Label("会议 ID: " + buildMeetingId());
-        meetingId.setStyle("-fx-text-fill: #8a8a95; -fx-font-size: 11px;");
+        meetingId.setStyle("-fx-text-fill: #98a0b5; -fx-font-size: 12px;");
 
-        VBox titleBox = new VBox(1, titleLabel, meetingId);
+        VBox titleBox = new VBox(2, titleLabel, meetingId);
         titleBox.setAlignment(Pos.CENTER_LEFT);
 
         Region spacer = new Region();
@@ -266,12 +273,12 @@ public class MeetingRoomView extends BorderPane {
         recordBadge.setStyle(recordBadgeStyle(false));
 
         // 倒计时
-        countdownLabel.setFont(Font.font("Consolas", FontWeight.BOLD, 18));
+        countdownLabel.setFont(Font.font("Consolas", FontWeight.BOLD, 19));
         countdownLabel.setStyle("-fx-text-fill: #7ee787;");
         countdownLabel.setText(formatTime(remainingSeconds));
 
-        Label countdownHint = new Label("剩余时间");
-        countdownHint.setStyle("-fx-text-fill: #6b6b76; -fx-font-size: 10px;");
+        Label countdownHint = new Label("会议剩余时长");
+        countdownHint.setStyle("-fx-text-fill: #98a0b5; -fx-font-size: 11.5px;");
 
         VBox countdownBox = new VBox(0, countdownLabel, countdownHint);
         countdownBox.setAlignment(Pos.CENTER_RIGHT);
@@ -288,13 +295,15 @@ public class MeetingRoomView extends BorderPane {
 
     private String recordBadgeStyle(boolean recording) {
         if (recording) {
-            return "-fx-text-fill: #ff5c5c; -fx-font-size: 12px; -fx-font-weight: bold;"
-                    + "-fx-background-color: rgba(255,92,92,0.14);"
-                    + "-fx-background-radius: 10; -fx-padding: 3 10 3 10;";
+            return "-fx-text-fill: #ff6b78; -fx-font-size: 12.5px; -fx-font-weight: bold;"
+                    + "-fx-background-color: rgba(255,92,92,0.18);"
+                    + "-fx-border-color: rgba(255,92,92,0.45);"
+                    + "-fx-border-radius: 12; -fx-background-radius: 12; -fx-padding: 4 12 4 12;";
         }
-        return "-fx-text-fill: #7a7a85; -fx-font-size: 12px;"
-                + "-fx-background-color: rgba(255,255,255,0.05);"
-                + "-fx-background-radius: 10; -fx-padding: 3 10 3 10;";
+        return "-fx-text-fill: #a2aab8; -fx-font-size: 12.5px; -fx-font-weight: bold;"
+                + "-fx-background-color: rgba(255,255,255,0.07);"
+                + "-fx-border-color: rgba(255,255,255,0.12);"
+                + "-fx-border-radius: 12; -fx-background-radius: 12; -fx-padding: 4 12 4 12;";
     }
 
     /* =========================================================
@@ -308,17 +317,20 @@ public class MeetingRoomView extends BorderPane {
         canvas.fitWidthProperty().bind(canvasHost.widthProperty().subtract(32));
         canvas.fitHeightProperty().bind(canvasHost.heightProperty().subtract(32));
 
-        canvasPlaceholder.setStyle("-fx-text-fill: #5a5a66; -fx-font-size: 14px;");
+        canvasPlaceholder.setStyle("-fx-text-fill: #9aa2b6; -fx-font-size: 15px;");
         canvasPlaceholder.setWrapText(true);
-        canvasPlaceholder.setMaxWidth(420);
+        canvasPlaceholder.setMaxWidth(480);
         canvasPlaceholder.setAlignment(Pos.CENTER);
 
         // 左下角状态角标：显示当前画面来源
-        previewBadge.setStyle("-fx-text-fill: #cfd3dc;"
-                + "-fx-font-size: 11px;"
-                + "-fx-background-color: rgba(0,0,0,0.55);"
-                + "-fx-background-radius: 4;"
-                + "-fx-padding: 3 8 3 8;");
+        previewBadge.setStyle("-fx-text-fill: #eef2fb;"
+                + "-fx-font-size: 12px;"
+                + "-fx-font-weight: bold;"
+                + "-fx-background-color: rgba(16,18,24,0.78);"
+                + "-fx-border-color: rgba(255,255,255,0.16);"
+                + "-fx-border-radius: 6;"
+                + "-fx-background-radius: 6;"
+                + "-fx-padding: 4 10 4 10;");
         previewBadge.setVisible(false);
         StackPane.setAlignment(previewBadge, Pos.BOTTOM_LEFT);
         StackPane.setMargin(previewBadge, new Insets(0, 0, 10, 12));
@@ -475,10 +487,10 @@ public class MeetingRoomView extends BorderPane {
     private Region buildSideBar() {
         // ---------- 成员列表 ----------
         Label membersTitle = new Label("参会成员");
-        membersTitle.setStyle("-fx-text-fill: #c9c9d1; -fx-font-size: 12px; -fx-font-weight: bold;");
+        membersTitle.setStyle("-fx-text-fill: #e4e7f0; -fx-font-size: 13px; -fx-font-weight: bold;");
 
         memberCountLabel.setText("1 人");
-        memberCountLabel.setStyle("-fx-text-fill: #7a7a85; -fx-font-size: 11px;");
+        memberCountLabel.setStyle("-fx-text-fill: #98a0b5; -fx-font-size: 12px;");
 
         Region membersSpacer = new Region();
         HBox.setHgrow(membersSpacer, Priority.ALWAYS);
@@ -486,35 +498,35 @@ public class MeetingRoomView extends BorderPane {
         HBox membersHeader = new HBox(8, membersTitle, membersSpacer, memberCountLabel);
         membersHeader.setAlignment(Pos.CENTER_LEFT);
 
-        VBox memberList = new VBox(6);
+        VBox memberList = new VBox(8);
         memberList.getChildren().addAll(
                 buildMemberRow(currentUser.getUsername() + "（我）",
                         currentUser.displayUserType(), true),
                 buildMemberRow("等待其他参会者加入…", "", false));
-        memberList.setPadding(new Insets(8, 0, 0, 0));
+        memberList.setPadding(new Insets(10, 0, 0, 0));
 
         // ---------- 聊天 ----------
         Label chatTitle = new Label("文字聊天");
-        chatTitle.setStyle("-fx-text-fill: #c9c9d1; -fx-font-size: 12px; -fx-font-weight: bold;");
+        chatTitle.setStyle("-fx-text-fill: #e4e7f0; -fx-font-size: 13px; -fx-font-weight: bold;");
 
         chatArea.setEditable(false);
         chatArea.setWrapText(true);
-        chatArea.setStyle("-fx-control-inner-background: #1e1e23;"
-                + "-fx-text-fill: #d5d5dd;"
-                + "-fx-font-size: 12px;"
-                + "-fx-background-color: #1e1e23;"
-                + "-fx-border-color: #33333a;"
+        chatArea.setStyle("-fx-control-inner-background: #1c1d23;"
+                + "-fx-text-fill: #e4e7f0;"
+                + "-fx-font-size: 13px;"
+                + "-fx-background-color: #1c1d23;"
+                + "-fx-border-color: #343744;"
                 + "-fx-border-radius: 6;");
         VBox.setVgrow(chatArea, Priority.ALWAYS);
 
-        chatInput.setPromptText("输入消息，Enter 发送");
+        chatInput.setPromptText("输入消息，Enter 发送（Shift+Enter 换行）…");
         chatInput.setPrefRowCount(2);
         chatInput.setWrapText(true);
-        chatInput.setStyle("-fx-control-inner-background: #26262c;"
-                + "-fx-text-fill: #e4e4ea;"
-                + "-fx-font-size: 12px;"
-                + "-fx-background-color: #26262c;"
-                + "-fx-border-color: #3a3a44;"
+        chatInput.setStyle("-fx-control-inner-background: #262831;"
+                + "-fx-text-fill: #f0f2f8;"
+                + "-fx-font-size: 13px;"
+                + "-fx-background-color: #262831;"
+                + "-fx-border-color: #3c4050;"
                 + "-fx-border-radius: 6;");
         chatInput.setOnKeyPressed(e -> {
             if (e.getCode() == javafx.scene.input.KeyCode.ENTER && !e.isShiftDown()) {
@@ -524,9 +536,12 @@ public class MeetingRoomView extends BorderPane {
         });
 
         Button sendBtn = new Button("发送");
-        sendBtn.setStyle("-fx-background-color: #4f7cf7; -fx-text-fill: white;"
-                + "-fx-font-size: 12px; -fx-background-radius: 5; -fx-cursor: hand;");
+        sendBtn.getStyleClass().add("room-send-btn");
+        sendBtn.setDisable(true);
+        sendBtn.setTooltip(new Tooltip("输入文字后点此发送，或直接按 Enter 键"));
         sendBtn.setOnAction(e -> sendChat());
+        chatInput.textProperty().addListener((obs, oldV, newV) ->
+                sendBtn.setDisable(newV == null || newV.isBlank()));
 
         Region sendSpacer = new Region();
         HBox.setHgrow(sendSpacer, Priority.ALWAYS);
@@ -546,18 +561,18 @@ public class MeetingRoomView extends BorderPane {
         transcriptArea = new TextArea();
         transcriptArea.setEditable(false);
         transcriptArea.setWrapText(true);
-        transcriptArea.setPromptText("录制完成后点击底部「📝 生成纪要」开始语音转写。");
-        transcriptArea.setStyle("-fx-control-inner-background: #1e1e23;"
-                + "-fx-text-fill: #d5d5dd;"
-                + "-fx-font-size: 12px;"
-                + "-fx-font-family: 'Consolas','WenQuanYi Micro Hei',monospace;"
-                + "-fx-background-color: #1e1e23;"
-                + "-fx-border-color: #33333a;"
+        transcriptArea.setPromptText("录制并停止后，底部紫色「📝 生成纪要」将亮起，点击即可转写并在此显示正文。");
+        transcriptArea.setStyle("-fx-control-inner-background: #1c1d23;"
+                + "-fx-text-fill: #e4e7f0;"
+                + "-fx-font-size: 13px;"
+                + "-fx-font-family: 'Consolas','WenQuanYi Micro Hei Mono','Noto Sans Mono',monospace;"
+                + "-fx-background-color: #1c1d23;"
+                + "-fx-border-color: #343744;"
                 + "-fx-border-radius: 6;");
         VBox.setVgrow(transcriptArea, Priority.ALWAYS);
 
         transcribeStatus.setText(describeTranscribeStatus());
-        transcribeStatus.setStyle("-fx-text-fill: #7a7a85; -fx-font-size: 10px;");
+        transcribeStatus.setStyle(transcribeStatusStyle(whisperService.checkAvailability() == null ? "READY" : "WARN"));
         transcribeStatus.setWrapText(true);
 
         VBox transcriptBox = new VBox(8, transcriptArea, transcribeStatus);
@@ -575,17 +590,18 @@ public class MeetingRoomView extends BorderPane {
         transcriptTab.setClosable(false);
 
         sideTabs = new TabPane(membersTab, chatTab, transcriptTab);
-        sideTabs.setTabMinWidth(58);
+        sideTabs.getStyleClass().add("room-side-tabs");
+        sideTabs.setTabMinWidth(66);
         sideTabs.setStyle("-fx-background-color: transparent;");
         sideTabs.getSelectionModel().select(chatTab);
         VBox.setVgrow(sideTabs, Priority.ALWAYS);
 
         VBox side = new VBox(10, sideTabs);
         side.setPadding(new Insets(10, 10, 8, 10));
-        side.setPrefWidth(300);
-        side.setMinWidth(260);
-        side.setMaxWidth(340);
-        side.setStyle("-fx-background-color: #202024; -fx-background-radius: 8;");
+        side.setPrefWidth(315);
+        side.setMinWidth(275);
+        side.setMaxWidth(360);
+        side.setStyle("-fx-background-color: #202026; -fx-background-radius: 8;");
         BorderPane.setMargin(side, new Insets(14, 14, 8, 8));
         return side;
     }
@@ -617,22 +633,31 @@ public class MeetingRoomView extends BorderPane {
 
     private Region buildMemberRow(String name, String tag, boolean isHost) {
         Label dot = new Label(isHost ? "👤" : "·");
-        dot.setStyle("-fx-text-fill: #8a8a95; -fx-font-size: 12px;");
+        dot.setStyle("-fx-text-fill: #98a0b5; -fx-font-size: 13px;");
 
         Label nameLabel = new Label(name);
-        nameLabel.setStyle("-fx-text-fill: " + (isHost ? "#e4e4ea" : "#5a5a66")
-                + "; -fx-font-size: 12px;");
+        nameLabel.setStyle("-fx-text-fill: " + (isHost ? "#edf0f7" : "#7e8599")
+                + "; -fx-font-size: 13px;");
 
         HBox row = new HBox(6, dot, nameLabel);
         if (tag != null && !tag.isBlank()) {
             Label tagLabel = new Label(tag);
-            tagLabel.setStyle("-fx-text-fill: #7ee787; -fx-font-size: 10px;"
-                    + "-fx-background-color: rgba(126,231,135,0.12);"
-                    + "-fx-background-radius: 8; -fx-padding: 1 6 1 6;");
+            tagLabel.setStyle("-fx-text-fill: #7ee787; -fx-font-size: 11px; -fx-font-weight: bold;"
+                    + "-fx-background-color: rgba(126,231,135,0.14);"
+                    + "-fx-background-radius: 8; -fx-padding: 2 8 2 8;");
             row.getChildren().add(tagLabel);
         }
         row.setAlignment(Pos.CENTER_LEFT);
         return row;
+    }
+
+    private String transcribeStatusStyle(String level) {
+        String color = switch (level) {
+            case "READY" -> "#4ade80";
+            case "ERROR" -> "#f87171";
+            default -> "#fbbf24";
+        };
+        return "-fx-text-fill: " + color + "; -fx-font-size: 12px;";
     }
 
     /* =========================================================
@@ -650,62 +675,192 @@ public class MeetingRoomView extends BorderPane {
         shareBtn.setOnAction(e -> toggleScreenShare());
 
         recordBtn = buildToolButton("⏺ 开始录制", false);
-        recordBtn.setStyle(toolButtonStyle(false).replace("#33333d", "#3d2a2a"));
         recordBtn.setOnAction(e -> toggleRecording());
 
         transcribeBtn = buildToolButton("📝 生成纪要", false);
-        transcribeBtn.setDisable(true);
         transcribeBtn.setOnAction(e -> startTranscription());
 
         exportBtn = buildToolButton("💾 导出纪要", false);
-        exportBtn.setDisable(true);
         exportBtn.setOnAction(e -> exportTranscript());
 
         leaveBtn = new Button("结束会议");
-        leaveBtn.setStyle("-fx-background-color: #e2465c;"
-                + "-fx-text-fill: white;"
-                + "-fx-font-size: 13px;"
-                + "-fx-font-weight: bold;"
-                + "-fx-background-radius: 22;"
-                + "-fx-cursor: hand;"
-                + "-fx-padding: 10 22 10 22;");
+        leaveBtn.getStyleClass().add("room-btn-leave");
         leaveBtn.setOnAction(e -> confirmLeave());
 
         HBox bar = new HBox(10, micBtn, camBtn, shareBtn, recordBtn,
                 transcribeBtn, exportBtn,
                 new Separator(javafx.geometry.Orientation.VERTICAL), leaveBtn);
         bar.setAlignment(Pos.CENTER);
-        bar.setPadding(new Insets(10, 24, 10, 24));
-        bar.setStyle("-fx-background-color: rgba(37,37,41,0.96);"
+        bar.setPadding(new Insets(10, 22, 10, 22));
+        bar.setStyle("-fx-background-color: rgba(34,35,42,0.96);"
                 + "-fx-background-radius: 26;"
-                + "-fx-border-color: #3a3a44;"
+                + "-fx-border-color: #3f4352;"
                 + "-fx-border-radius: 26;");
         bar.setMaxWidth(Region.USE_PREF_SIZE);
 
-        HBox host = new HBox(bar);
+        controlHintLabel.setStyle("-fx-text-fill: #9aa3b8; -fx-font-size: 12px;");
+        controlHintLabel.setAlignment(Pos.CENTER);
+
+        VBox host = new VBox(6, controlHintLabel, bar);
         host.setAlignment(Pos.CENTER);
-        host.setPadding(new Insets(6, 20, 16, 20));
+        host.setPadding(new Insets(4, 20, 14, 20));
         host.setStyle("-fx-background-color: #1a1a1e;");
+
+        refreshControlBarVisuals();
         return host;
     }
 
     private Button buildToolButton(String text, boolean active) {
         Button b = new Button(text);
-        b.setStyle(toolButtonStyle(active));
-        b.setFont(Font.font("System", 12));
-        b.setCursor(javafx.scene.Cursor.HAND);
+        applyRoomBtnClass(b, active ? "room-btn-on" : "room-btn-idle");
         return b;
     }
 
-    private String toolButtonStyle(boolean active) {
-        String bg = active ? "#3d5a8c" : "#33333d";
-        String fg = active ? "#ffffff" : "#9a9aa5";
-        return "-fx-background-color: " + bg + ";"
-                + "-fx-text-fill: " + fg + ";"
-                + "-fx-font-size: 12px;"
-                + "-fx-background-radius: 20;"
-                + "-fx-cursor: hand;"
-                + "-fx-padding: 9 16 9 16;";
+    private void applyRoomBtnClass(Button btn, String variantClass) {
+        if (btn == null) {
+            return;
+        }
+        btn.getStyleClass().removeIf(c -> c.startsWith("room-btn-"));
+        if (!btn.getStyleClass().contains("room-tool-btn")) {
+            btn.getStyleClass().add("room-tool-btn");
+        }
+        if (variantClass != null) {
+            btn.getStyleClass().add(variantClass);
+        }
+    }
+
+    /**
+     * 统一同步底部控制栏全部按钮的「高亮 / 暗淡不可点」样式、提示文案与提示条。
+     * 所有状态变化后调用即可，确保视觉反馈始终一致。
+     */
+    private void refreshControlBarVisuals() {
+        boolean recording = session != null;
+        boolean canCapture = camOn || micOn;
+        boolean hasAudio = lastAudioPath != null && Files.exists(lastAudioPath)
+                && safeSize(lastAudioPath) > 0;
+        boolean serviceReady = whisperService.checkAvailability() == null;
+        boolean hasTranscript = lastTranscript != null;
+
+        if (micBtn != null) {
+            micBtn.setDisable(recording || startingRecording || savingRecording || disposing);
+            micBtn.setText(micOn ? "🎤 麦克风" : "🎤 已静音");
+            applyRoomBtnClass(micBtn, micOn ? "room-btn-on" : "room-btn-idle");
+            micBtn.setTooltip(new Tooltip(micBtn.isDisabled()
+                    ? "录制启动/进行中已锁定麦克风，停止录制后可切换"
+                    : (micOn ? "麦克风已开启，点击静音" : "麦克风已静音，点击开启")));
+        }
+
+        if (camBtn != null) {
+            camBtn.setDisable(recording || startingRecording || savingRecording || disposing);
+            camBtn.setText(camOn ? "📷 摄像头" : "📷 已关闭");
+            applyRoomBtnClass(camBtn, camOn ? "room-btn-on" : "room-btn-idle");
+            camBtn.setTooltip(new Tooltip(camBtn.isDisabled()
+                    ? "录制启动/进行中已锁定摄像头，停止录制后可切换"
+                    : (camOn ? "摄像头已开启，点击关闭预览" : "摄像头已关闭，点击开启预览")));
+        }
+
+        if (shareBtn != null) {
+            shareBtn.setDisable(disposing);
+            shareBtn.setText(sharing ? "🖥 停止共享" : "🖥 共享屏幕");
+            applyRoomBtnClass(shareBtn, sharing ? "room-btn-active-teal" : "room-btn-idle");
+            shareBtn.setTooltip(new Tooltip(sharing
+                    ? "屏幕共享中，点击停止共享"
+                    : "开始共享当前电脑桌面"));
+        }
+
+        if (recordBtn != null) {
+            boolean disableRecord = startingRecording || savingRecording || transcribing
+                    || (!recording && !canCapture) || disposing;
+            recordBtn.setDisable(disableRecord);
+            if (savingRecording) {
+                recordBtn.setText("⏳ 正在保存…");
+            } else if (startingRecording) {
+                recordBtn.setText("⏳ 启动中…");
+            } else if (recording) {
+                recordBtn.setText("⏹ 停止录制");
+            } else {
+                recordBtn.setText("⏺ 开始录制");
+            }
+            applyRoomBtnClass(recordBtn, recording ? "room-btn-recording" : "room-btn-record-ready");
+            if (!recording && !canCapture) {
+                recordBtn.setTooltip(new Tooltip("摄像头与麦克风均已关闭，请至少开启一项后才可录制"));
+            } else if (transcribing) {
+                recordBtn.setTooltip(new Tooltip("正在转写会议纪要，请等待转写结束后再录制"));
+            } else if (recording) {
+                recordBtn.setTooltip(new Tooltip("正在录制中，点击停止并保存 MP4 与 WAV 文件"));
+            } else {
+                recordBtn.setTooltip(new Tooltip("开始录制（将采集："
+                        + (camOn && micOn ? "摄像头 + 麦克风" : (camOn ? "仅摄像头" : "仅麦克风")) + "）"));
+            }
+        }
+
+        if (transcribeBtn != null) {
+            boolean canClickTranscribe = hasAudio && !recording && !startingRecording
+                    && !savingRecording && !transcribing && !disposing;
+            transcribeBtn.setDisable(!canClickTranscribe);
+            transcribeBtn.setText(transcribing ? "⏳ 转写中…" : "📝 生成纪要");
+            applyRoomBtnClass(transcribeBtn, serviceReady
+                    ? "room-btn-highlight-purple" : "room-btn-highlight-amber");
+            if (!hasAudio) {
+                transcribeBtn.setTooltip(new Tooltip("请先完成一次录制生成 WAV 音频，该按钮才会亮起"));
+            } else if (recording || savingRecording || startingRecording) {
+                transcribeBtn.setTooltip(new Tooltip("请等待录制停止并保存完成"));
+            } else if (transcribing) {
+                transcribeBtn.setTooltip(new Tooltip("正在调用转写服务生成纪要…"));
+            } else if (!serviceReady) {
+                transcribeBtn.setTooltip(new Tooltip("音频已保存，但尚未配置转写密钥（点击可查看配置指引）"));
+            } else {
+                transcribeBtn.setTooltip(new Tooltip("音频已就绪，点击一键转写生成会议纪要"));
+            }
+        }
+
+        if (exportBtn != null) {
+            boolean canClickExport = hasTranscript && !transcribing && !disposing;
+            exportBtn.setDisable(!canClickExport);
+            applyRoomBtnClass(exportBtn, "room-btn-highlight-green");
+            exportBtn.setTooltip(new Tooltip(canClickExport
+                    ? "导出当前会议纪要为 Markdown 文件（data/summaries）"
+                    : "生成会议纪要后，此按钮会亮起并支持一键导出"));
+        }
+
+        if (leaveBtn != null) {
+            leaveBtn.setDisable(savingRecording || disposing);
+            leaveBtn.setTooltip(new Tooltip("结束本次会议并返回主大厅"));
+        }
+
+        // 底部单行状态提示，明确告诉用户为什么某些按键当前暗着或亮着
+        String hintText;
+        String hintColor;
+        if (savingRecording) {
+            hintText = "⏳ 正在保存录制文件（写入 MP4/WAV），请稍候…";
+            hintColor = "#fbbf24";
+        } else if (startingRecording) {
+            hintText = "⏳ 正在初始化 FFmpeg 音视频采集…";
+            hintColor = "#93c5fd";
+        } else if (transcribing) {
+            hintText = "⏳ 正在语音转写生成会议纪要，请稍候…";
+            hintColor = "#c4b5fd";
+        } else if (recording) {
+            hintText = "● 录制进行中：采集开关已锁定 · 点击「⏹ 停止录制」后「📝 生成纪要」将亮起";
+            hintColor = "#fca5a5";
+        } else if (!canCapture) {
+            hintText = "⚠ 麦克风与摄像头均已关闭（录制按钮已暗淡），请至少开启一项才可录制";
+            hintColor = "#fbbf24";
+        } else if (hasTranscript) {
+            hintText = "✅ 会议纪要已生成 · 可在右侧「纪要」页查看，或点击绿色「💾 导出纪要」另存";
+            hintColor = "#4ade80";
+        } else if (hasAudio && serviceReady) {
+            hintText = "✅ 音视频已保存 · 紫色「📝 生成纪要」已亮起，点击即可转写文字";
+            hintColor = "#c4b5fd";
+        } else if (hasAudio) {
+            hintText = "ℹ 音视频已保存 · 尚未配置 API 密钥，可点「📝 生成纪要」看说明或回大厅查询页补转";
+            hintColor = "#fbbf24";
+        } else {
+            hintText = "就绪 · 彩色高亮按钮可点击，暗淡按钮需先完成录制或转写后亮起";
+            hintColor = "#9aa3b8";
+        }
+        controlHintLabel.setText(hintText);
+        controlHintLabel.setStyle("-fx-text-fill: " + hintColor + "; -fx-font-size: 12px;");
     }
 
     /* =========================================================
@@ -954,8 +1109,7 @@ public class MeetingRoomView extends BorderPane {
     }
 
     private void updateShareButton(boolean active) {
-        shareBtn.setText(active ? "🖥 停止共享" : "🖥 共享屏幕");
-        shareBtn.setStyle(toolButtonStyle(active));
+        refreshControlBarVisuals();
     }
 
     private void updateCanvasPlaceholder() {
@@ -965,21 +1119,21 @@ public class MeetingRoomView extends BorderPane {
         canvas.setVisible(hasImage);
 
         if (sharing) {
-            previewBadge.setText("🖥 屏幕共享");
+            previewBadge.setText("🖥 屏幕共享中");
             previewBadge.setVisible(true);
             return;
         }
         if (previewActive && camOn) {
-            previewBadge.setText("📹 摄像头" + (micOn ? "" : " · 已静音"));
+            previewBadge.setText("📹 本地摄像头" + (micOn ? "" : " · 已静音"));
             previewBadge.setVisible(true);
             return;
         }
 
         previewBadge.setVisible(false);
         if (!camOn) {
-            canvasPlaceholder.setText("摄像头已关闭");
+            canvasPlaceholder.setText("📷 摄像头已关闭\n可点击下方「📷 已关闭」开启，或点击「🖥 共享屏幕」");
         } else {
-            canvasPlaceholder.setText("正在连接摄像头…");
+            canvasPlaceholder.setText("正在连接摄像头画面，请稍候…");
         }
     }
 
@@ -1183,27 +1337,15 @@ public class MeetingRoomView extends BorderPane {
      * @param hint 非空时写入录制按钮文字
      */
     private void setRecordingControlsBusy(boolean busy, String hint) {
-        if (micBtn != null) {
-            micBtn.setDisable(busy);
-        }
-        if (camBtn != null) {
-            camBtn.setDisable(busy);
-        }
-        // 保存期间也不允许触发转写，避免读写同一个音频文件
-        if (transcribeBtn != null && busy) {
-            transcribeBtn.setDisable(true);
-        }
-        if (recordBtn != null) {
-            recordBtn.setDisable(busy);
-            if (busy && hint != null) {
-                recordBtn.setText(hint);
-            }
+        this.savingRecording = busy;
+        refreshControlBarVisuals();
+        if (busy && hint != null && recordBtn != null) {
+            recordBtn.setText(hint);
         }
     }
 
     private void startRecording() {
-        recordBtn.setDisable(true);
-        recordBtn.setText("⏳ 启动中…");
+        startingRecording = true;
 
         // 新一轮录制：清空上一轮的状态，避免纪要/路径串到错误的会议记录
         this.meetingId = -1;
@@ -1212,23 +1354,17 @@ public class MeetingRoomView extends BorderPane {
         this.lastTranscript = null;
         this.summarySaveFuture = null;
         this.meetingCreateFuture = new java.util.concurrent.CompletableFuture<>();
-        if (transcribeBtn != null) {
-            transcribeBtn.setDisable(true);
-        }
-        if (exportBtn != null) {
-            exportBtn.setDisable(true);
-        }
         if (transcriptArea != null) {
             transcriptArea.clear();
         }
+        refreshControlBarVisuals();
 
         // 把当前开关状态作为录制参数，不再无条件同时采集
         final boolean useCam = camOn;
         final boolean useMic = micOn;
         if (!useCam && !useMic) {
-            recordBtn.setDisable(false);
-            recordBtn.setText("⏺ 开始录制");
-            recordBtn.setStyle(toolButtonStyle(false).replace("#33333d", "#3d2a2a"));
+            startingRecording = false;
+            refreshControlBarVisuals();
             showError("无法开始录制", "请至少开启摄像头或麦克风后再开始录制。");
             return;
         }
@@ -1251,9 +1387,8 @@ public class MeetingRoomView extends BorderPane {
                 Platform.runLater(() -> onRecordingStarted(s));
             } catch (Exception ex) {
                 Platform.runLater(() -> {
-                    recordBtn.setDisable(false);
-                    recordBtn.setText("⏺ 开始录制");
-                    recordBtn.setStyle(toolButtonStyle(false).replace("#33333d", "#3d2a2a"));
+                    startingRecording = false;
+                    refreshControlBarVisuals();
                     showRecordingFailure(ex);
                 });
             }
@@ -1263,27 +1398,14 @@ public class MeetingRoomView extends BorderPane {
     }
 
     private void onRecordingStarted(FfmpegService.RecordingSession s) {
+        this.startingRecording = false;
         this.session = s;
         this.recordedSeconds = 0;
         // 记住本次录制的产物路径（转写与入库都要用）
         this.lastVideoPath = s.getVideoPath();
         this.lastAudioPath = s.getAudioPath();
 
-        recordBtn.setDisable(false);
-        recordBtn.setText("⏹ 停止录制");
-        recordBtn.setStyle(toolButtonStyle(true).replace("#3d5a8c", "#a33a3a"));
-
-        // 录制期间不允许切换采集设备，也不允许转写
-        if (micBtn != null) {
-            micBtn.setDisable(true);
-        }
-        if (camBtn != null) {
-            camBtn.setDisable(true);
-        }
-        if (transcribeBtn != null) {
-            transcribeBtn.setDisable(true);
-        }
-
+        refreshControlBarVisuals();
         recordBadge.setStyle(recordBadgeStyle(true));
 
         String modeText = switch (s.getMode()) {
@@ -1401,36 +1523,27 @@ public class MeetingRoomView extends BorderPane {
         final String recordResult = result;
         Platform.runLater(() -> {
             stopRecordClock();
+            savingRecording = false;
 
             recordBadge.setText("● 未录制");
             recordBadge.setStyle(recordBadgeStyle(false));
 
-            if (recordBtn != null) {
-                recordBtn.setDisable(false);
-                recordBtn.setText("⏺ 开始录制");
-                recordBtn.setStyle(toolButtonStyle(false).replace("#33333d", "#3d2a2a"));
-            }
-            // 录制结束后恢复麦克风/摄像头开关
-            if (micBtn != null) {
-                micBtn.setDisable(false);
-            }
-            if (camBtn != null) {
-                camBtn.setDisable(false);
-            }
             // 有音频且转写服务就绪才能转写（兼容 API 与 LOCAL 模式）
             boolean canTranscribe = audioPath != null && Files.exists(audioPath)
                     && safeSize(audioPath) > 0;
             boolean serviceReady = whisperService.checkAvailability() == null;
-            if (transcribeBtn != null) {
-                transcribeBtn.setDisable(!canTranscribe || transcribing);
-            }
             if (!canTranscribe) {
                 transcribeStatus.setText("未找到本次录制的音频文件");
+                transcribeStatus.setStyle(transcribeStatusStyle("WARN"));
             } else if (!serviceReady) {
-                transcribeStatus.setText("音视频已保存，可在会议概要查询中配置密钥/模型后重新转写");
+                transcribeStatus.setText("音视频已保存，可配置 API 密钥或在会议概要查询中补转");
+                transcribeStatus.setStyle(transcribeStatusStyle("WARN"));
             } else {
                 transcribeStatus.setText(describeTranscribeStatus());
+                transcribeStatus.setStyle(transcribeStatusStyle("READY"));
             }
+
+            refreshControlBarVisuals();
 
             appendChatOnFxThread("系统", "录制已停止。\n" + recordResult);
 
@@ -1556,9 +1669,10 @@ public class MeetingRoomView extends BorderPane {
                 + (transcript.hasSegments()
                     ? " · " + transcript.getSegments().size() + " 个片段"
                     : " · 无时间戳"));
+        transcribeStatus.setStyle(transcribeStatusStyle("READY"));
 
         setTranscribeBusy(false, "📝 生成纪要");
-        exportBtn.setDisable(false);
+        refreshControlBarVisuals();
 
         // 自动落盘：转写成功即写入 data/summaries/*.md
         Path savedFile = writeSummaryFile(markdown);
@@ -1629,6 +1743,7 @@ public class MeetingRoomView extends BorderPane {
         String msg = ex.getMessage() == null ? ex.toString() : ex.getMessage();
         transcriptArea.setText("❌ 转写失败\n\n" + msg);
         transcribeStatus.setText("❌ 转写失败");
+        transcribeStatus.setStyle(transcribeStatusStyle("ERROR"));
         appendChat("系统", "转写失败：" + firstLine(msg));
 
         Alert alert = new Alert(Alert.AlertType.ERROR);
@@ -1641,12 +1756,9 @@ public class MeetingRoomView extends BorderPane {
 
     /** 转写期间锁定相关按钮，避免重复点击。 */
     private void setTranscribeBusy(boolean busy, String text) {
-        if (transcribeBtn != null) {
-            transcribeBtn.setDisable(busy || lastAudioPath == null);
+        refreshControlBarVisuals();
+        if (busy && text != null && transcribeBtn != null) {
             transcribeBtn.setText(text);
-        }
-        if (recordBtn != null) {
-            recordBtn.setDisable(busy);
         }
     }
 
@@ -1780,8 +1892,7 @@ public class MeetingRoomView extends BorderPane {
             return;
         }
         micOn = !micOn;
-        micBtn.setText(micOn ? "🎤 麦克风" : "🎤 已静音");
-        micBtn.setStyle(toolButtonStyle(micOn));
+        refreshControlBarVisuals();
         appendChat("系统", micOn ? "麦克风已开启" : "麦克风已静音");
         if (!sharing && previewActive) {
             updateCanvasPlaceholder();
@@ -1794,8 +1905,7 @@ public class MeetingRoomView extends BorderPane {
             return;
         }
         camOn = !camOn;
-        camBtn.setText(camOn ? "📷 摄像头" : "📷 已关闭");
-        camBtn.setStyle(toolButtonStyle(camOn));
+        refreshControlBarVisuals();
         appendChat("系统", camOn ? "摄像头已开启" : "摄像头已关闭");
 
         // 预览跟随开关：开启则重新起预览，关闭则停掉并回到占位提示
@@ -1866,10 +1976,8 @@ public class MeetingRoomView extends BorderPane {
         }
 
         // 有录制或纪要落库未完：先提示并在后台等待收尾，再回主界面。
-        setRecordingControlsBusy(true, session != null ? "正在保存录制文件…" : "正在保存纪要…");
-        if (leaveBtn != null) {
-            leaveBtn.setDisable(true);
-        }
+        setRecordingControlsBusy(true, session != null ? "⏳ 保存录制中…" : "⏳ 保存纪要中…");
+        refreshControlBarVisuals();
         Thread t = new Thread(() -> {
             if (session != null) {
                 stopRecordingInternal();
@@ -1881,9 +1989,8 @@ public class MeetingRoomView extends BorderPane {
                 }
             }
             Platform.runLater(() -> {
-                if (leaveBtn != null) {
-                    leaveBtn.setDisable(false);
-                }
+                savingRecording = false;
+                refreshControlBarVisuals();
                 if (onExit != null) {
                     onExit.run();
                 }

@@ -16,6 +16,7 @@ import javafx.scene.control.Separator;
 import javafx.scene.control.Tab;
 import javafx.scene.control.TabPane;
 import javafx.scene.control.TextField;
+import javafx.scene.control.Tooltip;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.Region;
@@ -90,7 +91,6 @@ public class LoginView extends HBox {
     public LoginView(Consumer<User> onLoginSuccess) {
         this.onLoginSuccess = onLoginSuccess;
 
-        getStyleClass().add("login-root");
         setStyle("-fx-background-color: #f4f6fb;");
 
         getChildren().addAll(buildBrandPane(), buildFormPane());
@@ -119,19 +119,21 @@ public class LoginView extends HBox {
         title.setStyle("-fx-text-fill: white;");
 
         Label slogan = new Label(AppConfig.APP_SLOGAN);
-        slogan.setStyle("-fx-text-fill: rgba(255,255,255,0.85); -fx-font-size: 14px;");
+        slogan.setStyle("-fx-text-fill: rgba(255,255,255,0.92); -fx-font-size: 15px;");
 
-        Label version = new Label("v" + AppConfig.APP_VERSION + " · 期末实训");
-        version.setStyle("-fx-text-fill: rgba(255,255,255,0.6); -fx-font-size: 12px;");
+        VBox highlights = new VBox(8,
+                brandFeature("•  本地摄像头 + 麦克风实时预览与录制"),
+                brandFeature("•  Whisper / OpenAI 自动生成会议纪要"),
+                brandFeature("•  历史会议检索与 Markdown 一键导出"));
+        highlights.setPadding(new Insets(12, 0, 0, 0));
+
+        Label version = new Label("v" + AppConfig.APP_VERSION + " · 面向对象程序设计期末实训");
+        version.setStyle("-fx-text-fill: rgba(255,255,255,0.75); -fx-font-size: 12px;");
 
         // 关闭程序按钮：避免 WSLg / 远程桌面下点窗口 × 无响应时无法退出
         Button quitBtn = new Button("退出程序");
-        quitBtn.setStyle("-fx-background-color: rgba(255,255,255,0.15);"
-                + "-fx-text-fill: white;"
-                + "-fx-font-size: 12px;"
-                + "-fx-background-radius: 5;"
-                + "-fx-cursor: hand;"
-                + "-fx-padding: 5 14 5 14;");
+        quitBtn.getStyleClass().add("btn-quit-brand");
+        quitBtn.setTooltip(new Tooltip("关闭并退出应用"));
         quitBtn.setOnAction(e -> {
             if (onQuit != null) {
                 onQuit.run();
@@ -139,13 +141,13 @@ public class LoginView extends HBox {
         });
 
         Separator sp = new Separator();
-        sp.setMaxWidth(60);
-        sp.setStyle("-fx-background-color: rgba(255,255,255,0.5);");
+        sp.setMaxWidth(64);
+        sp.setStyle("-fx-background-color: rgba(255,255,255,0.55);");
 
         Region spacer = new Region();
         VBox.setVgrow(spacer, Priority.ALWAYS);
 
-        VBox box = new VBox(12, title, slogan, sp, spacer, version, quitBtn);
+        VBox box = new VBox(12, title, slogan, sp, highlights, spacer, version, quitBtn);
         box.setAlignment(Pos.CENTER_LEFT);
         box.setPadding(new Insets(48, 36, 36, 36));
         box.setPrefWidth(330);
@@ -153,6 +155,13 @@ public class LoginView extends HBox {
         box.setStyle("-fx-background-color: linear-gradient(to bottom right, #4f7cf7, #2b4bd0);");
 
         return box;
+    }
+
+    private Label brandFeature(String text) {
+        Label l = new Label(text);
+        l.setStyle("-fx-text-fill: rgba(255,255,255,0.88); -fx-font-size: 13px;");
+        l.setWrapText(true);
+        return l;
     }
 
     /* =========================================================
@@ -167,7 +176,8 @@ public class LoginView extends HBox {
         registerTab.setClosable(false);
 
         TabPane tabPane = new TabPane(loginTab, registerTab);
-        tabPane.setTabMinWidth(88);
+        tabPane.getStyleClass().add("light-tabs");
+        tabPane.setTabMinWidth(100);
         tabPane.setStyle("-fx-background-color: transparent;");
 
         VBox wrapper = new VBox(tabPane);
@@ -204,24 +214,26 @@ public class LoginView extends HBox {
 
     private Region buildLoginForm() {
         loginUsername.setPromptText("请输入用户名，如 admin");
-        loginPassword.setPromptText("请输入密码");
+        loginPassword.setPromptText("请输入密码（按 Enter 登录）");
 
         styleField(loginUsername);
         styleField(loginPassword);
 
-        loginMessage.setStyle("-fx-text-fill: #d93025; -fx-font-size: 12px;");
+        loginMessage.setStyle("-fx-text-fill: #d93025; -fx-font-size: 12.5px;");
         loginMessage.setWrapText(true);
-        loginMessage.setMinHeight(20);
+        loginMessage.setMinHeight(22);
 
         loginBtn = new Button("登 录");
         loginBtn.setMaxWidth(Double.MAX_VALUE);
         stylePrimaryButton(loginBtn);
+        loginBtn.setTooltip(new Tooltip("验证账号密码并进入主界面"));
         loginBtn.setOnAction(e -> doLogin());
         loginPassword.setOnAction(e -> doLogin());
         loginUsername.setOnAction(e -> loginPassword.requestFocus());
 
-        Label hint = new Label("测试账号：admin / 123456");
-        hint.setStyle("-fx-text-fill: #8a90a2; -fx-font-size: 12px;");
+        Label hint = new Label("提示：内置演示账号 admin / 123456，也可切换「注册」创建新账号");
+        hint.setStyle("-fx-text-fill: #5c647a; -fx-font-size: 12px;");
+        hint.setWrapText(true);
 
         VBox box = new VBox(14,
                 label("用户名"), loginUsername,
@@ -256,14 +268,14 @@ public class LoginView extends HBox {
                 + "-fx-font-size: 13px;");
         regUserType.valueProperty().addListener((obs, oldV, newV) -> refreshVipPreview());
 
-        regVipPreview.setStyle("-fx-text-fill: #1e7e34; -fx-font-size: 11px;");
+        regVipPreview.setStyle("-fx-text-fill: #1e7e34; -fx-font-size: 12px;");
         regVipPreview.setWrapText(true);
-        regVipPreview.setMinHeight(18);
+        regVipPreview.setMinHeight(20);
         refreshVipPreview();
 
-        regMessage.setStyle("-fx-text-fill: #d93025; -fx-font-size: 12px;");
+        regMessage.setStyle("-fx-text-fill: #d93025; -fx-font-size: 12.5px;");
         regMessage.setWrapText(true);
-        regMessage.setMinHeight(20);
+        regMessage.setMinHeight(22);
 
         registerBtn = new Button("注 册");
         registerBtn.setMaxWidth(Double.MAX_VALUE);
@@ -288,17 +300,17 @@ public class LoginView extends HBox {
     private void refreshVipPreview() {
         AccountType type = regUserType.getValue();
         if (type == null || type == AccountType.NORMAL) {
-            regVipPreview.setText("当前选择：普通用户，无会员有效期");
-            regVipPreview.setStyle("-fx-text-fill: #8a90a2; -fx-font-size: 11px;");
+            regVipPreview.setText("当前选择：普通用户（可在登录后随时模拟充值会员）");
+            regVipPreview.setStyle("-fx-text-fill: #5c647a; -fx-font-size: 12px;");
             return;
         }
         LocalDateTime start = LocalDateTime.now();
         LocalDateTime end = start.plusDays(type.days());
         DateTimeFormatter fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
-        regVipPreview.setText("会员生效：" + start.format(fmt)
+        regVipPreview.setText("✓ 会员生效：" + start.format(fmt)
                 + "　到期：" + end.format(fmt)
                 + "（共 " + type.days() + " 天）");
-        regVipPreview.setStyle("-fx-text-fill: #1e7e34; -fx-font-size: 11px;");
+        regVipPreview.setStyle("-fx-text-fill: #1e7e34; -fx-font-size: 12px;");
     }
 
     /* =========================================================
@@ -437,36 +449,29 @@ public class LoginView extends HBox {
     private void setMessage(Label label, String text, boolean success) {
         label.setText(text);
         label.setStyle(success
-                ? "-fx-text-fill: #1e7e34; -fx-font-size: 12px;"
-                : "-fx-text-fill: #d93025; -fx-font-size: 12px;");
+                ? "-fx-text-fill: #1e7e34; -fx-font-size: 12.5px;"
+                : "-fx-text-fill: #d93025; -fx-font-size: 12.5px;");
     }
 
     private Label label(String text) {
         Label l = new Label(text);
-        l.setStyle("-fx-text-fill: #4a5064; -fx-font-size: 12px; -fx-font-weight: bold;");
+        l.setStyle("-fx-text-fill: #3d4459; -fx-font-size: 12.5px; -fx-font-weight: bold;");
         return l;
     }
 
     private void styleField(TextField field) {
-        field.setPrefHeight(38);
+        field.setPrefHeight(40);
         field.setStyle("-fx-background-color: white;"
                 + "-fx-border-color: #d7dbe6;"
                 + "-fx-border-radius: 6;"
                 + "-fx-background-radius: 6;"
                 + "-fx-padding: 0 12 0 12;"
-                + "-fx-font-size: 13px;");
+                + "-fx-font-size: 13.5px;");
     }
 
     private void stylePrimaryButton(Button btn) {
-        btn.setPrefHeight(40);
-        btn.setStyle("-fx-background-color: #4f7cf7;"
-                + "-fx-text-fill: white;"
-                + "-fx-font-size: 14px;"
-                + "-fx-font-weight: bold;"
-                + "-fx-background-radius: 6;"
-                + "-fx-cursor: hand;");
-        btn.setOnMouseEntered(e -> btn.setStyle(btn.getStyle().replace("#4f7cf7", "#3f6ae6")));
-        btn.setOnMouseExited(e -> btn.setStyle(btn.getStyle().replace("#3f6ae6", "#4f7cf7")));
+        btn.setPrefHeight(42);
+        btn.getStyleClass().add("btn-primary");
     }
 
     private String rootMessage(Throwable ex) {

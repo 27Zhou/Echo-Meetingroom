@@ -1,0 +1,365 @@
+/* =========================================================
+ * EchoMeetingRoom 全局界面样式（字体、提示、按钮高亮/置灰）
+ * ========================================================= */
+
+.root {
+    -fx-font-family: "Microsoft YaHei UI", "PingFang SC", "WenQuanYi Micro Hei", "Ubuntu Sans", "Noto Sans CJK SC", sans-serif;
+    -fx-font-size: 13px;
+}
+
+.label, .button, .text-input, .tab-label, .table-cell, .column-header .label {
+    -fx-font-smoothing-type: gray;
+}
+
+/* 提示气泡：高对比深色圆角 */
+.tooltip {
+    -fx-background-color: #1e2433;
+    -fx-text-fill: #f3f6fc;
+    -fx-font-size: 12px;
+    -fx-padding: 6 10 6 10;
+    -fx-background-radius: 6;
+    -fx-border-color: #36415c;
+    -fx-border-radius: 6;
+    -fx-border-width: 1;
+}
+
+/* 浅色主按钮（登录 / 注册） */
+.btn-primary {
+    -fx-background-color: #4f7cf7;
+    -fx-text-fill: #ffffff;
+    -fx-font-size: 14px;
+    -fx-font-weight: bold;
+    -fx-background-radius: 7;
+    -fx-cursor: hand;
+    -fx-padding: 8 16 8 16;
+}
+.btn-primary:hover {
+    -fx-background-color: #3b69eb;
+}
+.btn-primary:pressed {
+    -fx-background-color: #2f59d4;
+}
+.btn-primary:disabled {
+    -fx-background-color: #cfd6ea;
+    -fx-text-fill: #7b839c;
+    -fx-opacity: 0.72;
+    -fx-cursor: default;
+}
+
+/* 登录页品牌区退出按钮 */
+.btn-quit-brand {
+    -fx-background-color: rgba(255, 255, 255, 0.16);
+    -fx-border-color: rgba(255, 255, 255, 0.28);
+    -fx-border-radius: 6;
+    -fx-background-radius: 6;
+    -fx-text-fill: #ffffff;
+    -fx-font-size: 12px;
+    -fx-font-weight: bold;
+    -fx-cursor: hand;
+    -fx-padding: 6 16 6 16;
+}
+.btn-quit-brand:hover {
+    -fx-background-color: rgba(255, 255, 255, 0.28);
+}
+
+/* 主界面顶部按钮 */
+.btn-header-amber {
+    -fx-background-color: #f59e0b;
+    -fx-text-fill: #ffffff;
+    -fx-font-size: 12.5px;
+    -fx-font-weight: bold;
+    -fx-background-radius: 6;
+    -fx-cursor: hand;
+    -fx-padding: 6 14 6 14;
+}
+.btn-header-amber:hover {
+    -fx-background-color: #d98a07;
+}
+.btn-header-amber:disabled {
+    -fx-background-color: #e5e8f0;
+    -fx-text-fill: #949bb0;
+    -fx-opacity: 0.75;
+    -fx-cursor: default;
+}
+
+.btn-header-outline {
+    -fx-background-color: #ffffff;
+    -fx-border-color: #cfd6e6;
+    -fx-border-radius: 6;
+    -fx-background-radius: 6;
+    -fx-text-fill: #3d4459;
+    -fx-font-size: 12.5px;
+    -fx-cursor: hand;
+    -fx-padding: 5 12 5 12;
+}
+.btn-header-outline:hover {
+    -fx-background-color: #f4f6fb;
+    -fx-border-color: #aab4cc;
+}
+
+.btn-header-danger {
+    -fx-background-color: #fff6f6;
+    -fx-border-color: #eab5b5;
+    -fx-border-radius: 6;
+    -fx-background-radius: 6;
+    -fx-text-fill: #c0453f;
+    -fx-font-size: 12.5px;
+    -fx-cursor: hand;
+    -fx-padding: 5 12 5 12;
+}
+.btn-header-danger:hover {
+    -fx-background-color: #ffe8e8;
+    -fx-border-color: #df8e8e;
+}
+
+/* 查询页工具栏按钮：可用时高亮彩色，不可用时明显暗淡置灰 */
+.toolbar-btn {
+    -fx-font-size: 12.5px;
+    -fx-font-weight: bold;
+    -fx-background-radius: 6;
+    -fx-text-fill: #ffffff;
+    -fx-cursor: hand;
+    -fx-padding: 7 14 7 14;
+}
+.toolbar-btn.btn-blue {
+    -fx-background-color: #4f7cf7;
+}
+.toolbar-btn.btn-blue:hover {
+    -fx-background-color: #3a68ea;
+}
+.toolbar-btn.btn-slate {
+    -fx-background-color: #555d75;
+}
+.toolbar-btn.btn-slate:hover {
+    -fx-background-color: #434b61;
+}
+.toolbar-btn.btn-purple {
+    -fx-background-color: #7455f7;
+}
+.toolbar-btn.btn-purple:hover {
+    -fx-background-color: #6141e6;
+}
+.toolbar-btn.btn-green {
+    -fx-background-color: #279d40;
+}
+.toolbar-btn.btn-green:hover {
+    -fx-background-color: #208736;
+}
+.toolbar-btn.btn-amber {
+    -fx-background-color: #e69100;
+}
+.toolbar-btn.btn-amber:hover {
+    -fx-background-color: #cc8000;
+}
+.toolbar-btn:disabled {
+    -fx-background-color: #e1e5ef;
+    -fx-text-fill: #9198ad;
+    -fx-border-color: #d3d8e6;
+    -fx-border-radius: 6;
+    -fx-opacity: 0.72;
+    -fx-cursor: default;
+}
+
+/* 浅色列表与页签 */
+.light-tabs .tab-header-area .tab-header-background {
+    -fx-background-color: transparent;
+}
+.light-tabs .tab {
+    -fx-background-color: #e9edf7;
+    -fx-background-radius: 7 7 0 0;
+    -fx-padding: 7 18 7 18;
+}
+.light-tabs .tab:selected {
+    -fx-background-color: #ffffff;
+    -fx-border-color: #4f7cf7 transparent transparent transparent;
+    -fx-border-width: 2.5 0 0 0;
+}
+.light-tabs .tab .tab-label {
+    -fx-text-fill: #5d647a;
+    -fx-font-size: 13px;
+    -fx-font-weight: bold;
+}
+.light-tabs .tab:selected .tab-label {
+    -fx-text-fill: #2548b8;
+}
+
+.table-view {
+    -fx-background-color: #ffffff;
+    -fx-border-color: #e3e7f2;
+    -fx-border-radius: 6;
+    -fx-background-radius: 6;
+}
+.table-view .column-header-background {
+    -fx-background-color: #f6f8fc;
+}
+.table-view .column-header {
+    -fx-background-color: transparent;
+    -fx-border-color: transparent transparent #e6eaf4 transparent;
+    -fx-padding: 6 4 6 4;
+}
+.table-view .column-header .label {
+    -fx-text-fill: #4c5369;
+    -fx-font-size: 12.5px;
+    -fx-font-weight: bold;
+}
+.table-row-cell {
+    -fx-cell-size: 34px;
+}
+.table-row-cell:filled:hover {
+    -fx-background-color: #f3f6fe;
+}
+.table-row-cell:filled:selected {
+    -fx-background-color: #e6eeff;
+}
+.table-row-cell:filled:selected .table-cell {
+    -fx-text-fill: #1c243b;
+    -fx-font-weight: bold;
+}
+
+/* =========================================================
+ * 深色会议室专有样式
+ * ========================================================= */
+
+.room-side-tabs .tab-header-area .tab-header-background {
+    -fx-background-color: #18191e;
+    -fx-background-radius: 6;
+}
+.room-side-tabs .tab {
+    -fx-background-color: transparent;
+    -fx-padding: 6 12 6 12;
+}
+.room-side-tabs .tab:selected {
+    -fx-background-color: #2b2e3a;
+    -fx-background-radius: 6;
+    -fx-border-color: transparent transparent #4f7cf7 transparent;
+    -fx-border-width: 0 0 2 0;
+}
+.room-side-tabs .tab .tab-label {
+    -fx-text-fill: #98a0b5;
+    -fx-font-size: 12.5px;
+    -fx-font-weight: bold;
+}
+.room-side-tabs .tab:selected .tab-label {
+    -fx-text-fill: #ffffff;
+}
+
+/* 会议室底部按钮：可用/激活高亮 vs 不可用明确暗淡 */
+.room-tool-btn {
+    -fx-font-size: 12.5px;
+    -fx-font-weight: bold;
+    -fx-background-radius: 20;
+    -fx-border-radius: 20;
+    -fx-border-width: 1;
+    -fx-cursor: hand;
+    -fx-padding: 9 16 9 16;
+}
+.room-btn-on {
+    -fx-background-color: #3b6ef5;
+    -fx-border-color: #638eff;
+    -fx-text-fill: #ffffff;
+}
+.room-btn-on:hover {
+    -fx-background-color: #4c7cff;
+}
+.room-btn-active-teal {
+    -fx-background-color: #1f9d60;
+    -fx-border-color: #3dc783;
+    -fx-text-fill: #ffffff;
+}
+.room-btn-active-teal:hover {
+    -fx-background-color: #25b06d;
+}
+.room-btn-idle {
+    -fx-background-color: #3a3d4c;
+    -fx-border-color: #54596e;
+    -fx-text-fill: #eef1f8;
+}
+.room-btn-idle:hover {
+    -fx-background-color: #484c5e;
+    -fx-border-color: #6c728a;
+}
+.room-btn-record-ready {
+    -fx-background-color: #a63a46;
+    -fx-border-color: #d15663;
+    -fx-text-fill: #ffffff;
+}
+.room-btn-record-ready:hover {
+    -fx-background-color: #bc4351;
+}
+.room-btn-recording {
+    -fx-background-color: #dc3545;
+    -fx-border-color: #ff7582;
+    -fx-text-fill: #ffffff;
+}
+.room-btn-recording:hover {
+    -fx-background-color: #eb4252;
+}
+.room-btn-highlight-purple {
+    -fx-background-color: #6d5dfc;
+    -fx-border-color: #968aff;
+    -fx-text-fill: #ffffff;
+}
+.room-btn-highlight-purple:hover {
+    -fx-background-color: #7c6dff;
+}
+.room-btn-highlight-amber {
+    -fx-background-color: #8f681d;
+    -fx-border-color: #c79434;
+    -fx-text-fill: #fff6dc;
+}
+.room-btn-highlight-amber:hover {
+    -fx-background-color: #a67a24;
+}
+.room-btn-highlight-green {
+    -fx-background-color: #2ea043;
+    -fx-border-color: #4dc964;
+    -fx-text-fill: #ffffff;
+}
+.room-btn-highlight-green:hover {
+    -fx-background-color: #37b44f;
+}
+.room-btn-leave {
+    -fx-background-color: #e2465c;
+    -fx-border-color: #f46c7f;
+    -fx-text-fill: #ffffff;
+    -fx-font-size: 13px;
+    -fx-font-weight: bold;
+    -fx-background-radius: 22;
+    -fx-border-radius: 22;
+    -fx-border-width: 1;
+    -fx-cursor: hand;
+    -fx-padding: 9 20 9 20;
+}
+.room-btn-leave:hover {
+    -fx-background-color: #f05369;
+}
+
+/* 所有会议室控制按钮禁用时的统一样式：低饱和暗灰 + 默认鼠标 */
+.room-tool-btn:disabled,
+.room-btn-leave:disabled {
+    -fx-background-color: #23242c;
+    -fx-border-color: #30323d;
+    -fx-text-fill: #5a5e70;
+    -fx-opacity: 0.56;
+    -fx-cursor: default;
+}
+
+/* 聊天发送按钮 */
+.room-send-btn {
+    -fx-background-color: #4f7cf7;
+    -fx-text-fill: #ffffff;
+    -fx-font-size: 12.5px;
+    -fx-font-weight: bold;
+    -fx-background-radius: 6;
+    -fx-cursor: hand;
+    -fx-padding: 6 16 6 16;
+}
+.room-send-btn:hover {
+    -fx-background-color: #3b69eb;
+}
+.room-send-btn:disabled {
+    -fx-background-color: #2a2c36;
+    -fx-text-fill: #5f6475;
+    -fx-opacity: 0.62;
+    -fx-cursor: default;
+}

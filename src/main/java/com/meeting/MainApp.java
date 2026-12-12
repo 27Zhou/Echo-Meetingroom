@@ -325,18 +325,43 @@ public class MainApp extends Application {
      * 只关 {@link Stage} 与 {@link javafx.stage.PopupWindow} 之外的窗口，
      * 主舞台由 {@link Platform#exit()} 负责，避免重复触发关闭事件。
      */
+    /**
+     * 关闭所有非主窗口（模态 Alert / Dialog）。
+     * <p>
+     * 只关主舞台之外的窗口；主舞台由 {@link Platform#exit()} 负责，
+     * 避免重复触发关闭事件。
+     * <p>
+     * <b>两个必踩的坑</b>：
+     * <ol>
+     *   <li>{@code Window.getWindows()} 返回的是<b>活列表</b>，{@code hide()}
+     *       会把窗口从中移除，边遍历边删会抛
+     *       {@code IndexOutOfBoundsException}。必须先复制一份快照。</li>
+     *   <li>对话框带嵌套事件循环，{@code hide()} 时若该循环已不在运行，
+     *       会抛 {@code IllegalArgumentException: Key not associated with
+     *       a running event loop}。所以每个窗口单独 try/catch，
+     *       一个失败不影响其他窗口。</li>
+     * </ol>
+     */
     private void closeAllDialogs() {
+        // 快照：hide() 会修改源列表
+        final java.util.List<javafx.stage.Window> snapshot;
         try {
-            for (javafx.stage.Window w : javafx.stage.Window.getWindows()) {
-                if (w == primaryStage) {
-                    continue;
-                }
+            snapshot = new java.util.ArrayList<>(javafx.stage.Window.getWindows());
+        } catch (Exception e) {
+            return;
+        }
+
+        for (javafx.stage.Window w : snapshot) {
+            if (w == primaryStage || w == null) {
+                continue;
+            }
+            try {
                 if (w.isShowing()) {
                     w.hide();
                 }
+            } catch (Exception ignored) {
+                // 单个窗口关不掉不应阻断退出流程
             }
-        } catch (Exception ignored) {
-            // 关闭对话框失败不应阻断退出流程
         }
     }
 

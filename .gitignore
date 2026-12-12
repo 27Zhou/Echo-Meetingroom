@@ -33,6 +33,9 @@ logs/
 hs_err_pid*.log
 replay_pid*.log
 
+# ---------- 一键启动脚本的运行期状态 ----------
+.run/
+
 # ---------- IDE / 编辑器 ----------
 .vscode/
 .idea/

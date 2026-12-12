@@ -53,6 +53,11 @@ public class DashboardView extends BorderPane {
     /** 大厅底部的会员状态条（充值后需与顶部同步刷新）。 */
     private final Label vipBar = new Label();
 
+    /* 会议概要查询页（真实界面） */
+    private MeetingQueryView queryView;
+    private TabPane mainTabs;
+    private Tab summaryTab;
+
     public DashboardView(User currentUser, Runnable onLogout) {
         this.currentUser = currentUser;
         this.onLogout = onLogout;
@@ -144,18 +149,42 @@ public class DashboardView extends BorderPane {
 
     private Region buildBody() {
         Tab meetingTab = new Tab("在线会议与屏幕共享", buildMeetingHome());
-        Tab summaryTab = new Tab("会议概要查询", buildSummaryPlaceholder());
+
+        queryView = new MeetingQueryView(currentUser);
+        summaryTab = new Tab("会议概要查询", queryView);
 
         meetingTab.setClosable(false);
         summaryTab.setClosable(false);
 
-        TabPane tabPane = new TabPane(meetingTab, summaryTab);
-        tabPane.setTabMinWidth(150);
-        tabPane.setStyle("-fx-background-color: transparent;");
+        mainTabs = new TabPane(meetingTab, summaryTab);
+        mainTabs.setTabMinWidth(150);
+        mainTabs.setStyle("-fx-background-color: transparent;");
 
-        BorderPane wrapper = new BorderPane(tabPane);
+        // 切到「会议概要查询」页签时自动刷新列表
+        mainTabs.getSelectionModel().selectedItemProperty().addListener(
+                (obs, oldTab, newTab) -> {
+                    if (newTab == summaryTab && queryView != null) {
+                        queryView.refreshList();
+                    }
+                });
+
+        BorderPane wrapper = new BorderPane(mainTabs);
         wrapper.setPadding(new Insets(8, 16, 16, 16));
         return wrapper;
+    }
+
+    /**
+     * 切到「会议概要查询」页签并刷新列表。
+     * <p>
+     * 由大厅「📄 历史会议纪要」大卡片调用，也供从会议室返回后刷新使用。
+     */
+    public void showSummaryTab() {
+        if (mainTabs != null && summaryTab != null) {
+            mainTabs.getSelectionModel().select(summaryTab);
+        }
+        if (queryView != null) {
+            queryView.refreshList();
+        }
     }
 
     /* =========================================================
@@ -167,7 +196,7 @@ public class DashboardView extends BorderPane {
         heading.setFont(Font.font("System", FontWeight.BOLD, 22));
         heading.setStyle("-fx-text-fill: #1f2437;");
 
-        Label subHeading = new Label("选择下方任一入口，或在右侧查看你的会员状态");
+        Label subHeading = new Label("选择下方任一入口，顶部和下方可查看当前会员状态");
         subHeading.setStyle("-fx-text-fill: #8a90a2; -fx-font-size: 13px;");
 
         VBox head = new VBox(4, heading, subHeading);
@@ -334,13 +363,8 @@ public class DashboardView extends BorderPane {
         VBox box = new VBox(10,
                 new Label("主持人 IP"), hostField,
                 new Label("端口"), portField,
-                new Label("会议主题（本地显示用）"), titleField,
-                new Label("本地倒计时（分钟）"), durationBox,
-                new Label("本版本为单机演示：跨机 TCP 互联将在后续版本接入，"
-                        + "当前会直接进入本地会议室界面。"));
-        Label joinHint = (Label) box.getChildren().get(box.getChildren().size() - 1);
-        joinHint.setStyle("-fx-text-fill: #9aa0b4; -fx-font-size: 11px;");
-        joinHint.setWrapText(true);
+                new Label("会议主题"), titleField,
+                new Label("会议时长（分钟）"), durationBox);
         box.setPadding(new Insets(12, 4, 4, 4));
 
         dialog.getDialogPane().setContent(box);
@@ -352,18 +376,8 @@ public class DashboardView extends BorderPane {
             return;
         }
 
-        String host = hostField.getText() == null ? "127.0.0.1" : hostField.getText().trim();
-        String port = portField.getText() == null ? "8888" : portField.getText().trim();
         String title = titleField.getText() == null ? "加入的会议" : titleField.getText().trim();
         int minutes = durationBox.getValue() == null ? 15 : durationBox.getValue();
-
-        Alert note = new Alert(Alert.AlertType.INFORMATION);
-        note.setTitle("单机演示模式");
-        note.setHeaderText("已记录目标：" + host + ":" + port);
-        note.setContentText("当前版本尚未接入跨机 TCP 通信，将直接进入本地会议室界面。\n"
-                + "跨机互联功能计划在后续版本实现。");
-        note.showAndWait();
-
         enterMeetingRoom(title, minutes);
     }
 
@@ -377,58 +391,8 @@ public class DashboardView extends BorderPane {
     }
 
     private void showSummaryEntry() {
-        Alert alert = new Alert(Alert.AlertType.INFORMATION);
-        alert.setTitle("历史会议纪要");
-        alert.setHeaderText("功能开发中");
-        alert.setContentText("会议纪要检索将在语音转写（OpenAI Whisper API）接入后一并上线。\n"
-                + "当前可先通过「会议概要查询」页签查看框架界面。");
-        alert.showAndWait();
-    }
-
-    /** 会议概要查询页占位。 */
-    private Region buildSummaryPlaceholder() {
-        return placeholder("会议概要查询", new String[]{
-                "· 按时间 / 标题 / 关键词检索历史会议",
-                "· 查看 Whisper 转写原文与自动生成的会议纪要",
-                "· 导出纪要文件（.txt / .md）"
-        }, "第 4 天开始实现");
-    }
-
-    /** 统一的"施工中"占位面板。 */
-    private Region placeholder(String title, String[] bullets, String note) {
-        Label titleLabel = new Label(title);
-        titleLabel.setFont(Font.font("System", FontWeight.BOLD, 18));
-        titleLabel.setStyle("-fx-text-fill: #1f2437;");
-
-        VBox list = new VBox(8);
-        for (String b : bullets) {
-            Label item = new Label(b);
-            item.setStyle("-fx-text-fill: #5b6178; -fx-font-size: 13px;");
-            item.setWrapText(true);
-            list.getChildren().add(item);
-        }
-
-        Separator sep = new Separator();
-        sep.setMaxWidth(360);
-
-        Label noteLabel = new Label("开发计划：" + note);
-        noteLabel.setStyle("-fx-text-fill: #4f7cf7; -fx-font-size: 12px; -fx-font-weight: bold;");
-
-        Label tipLabel = new Label("此模块计划在后续步骤接入，当前为界面框架。");
-        tipLabel.setStyle("-fx-text-fill: #9aa0b4; -fx-font-size: 12px;");
-
-        VBox card = new VBox(14, titleLabel, sep, list, noteLabel, tipLabel);
-        card.setPadding(new Insets(28, 32, 28, 32));
-        card.setStyle("-fx-background-color: white;"
-                + "-fx-background-radius: 8;"
-                + "-fx-border-color: #e6e9f2;"
-                + "-fx-border-radius: 8;");
-        card.setMaxWidth(640);
-
-        VBox host = new VBox(card);
-        host.setAlignment(Pos.TOP_CENTER);
-        host.setPadding(new Insets(24));
-        return host;
+        // 直接切到「会议概要查询」页签并刷新列表
+        showSummaryTab();
     }
 
     private void showPlaceholder(String title, String content) {

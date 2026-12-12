@@ -344,9 +344,21 @@ public final class AppConfig {
         return env("ECHO_WHISPER_BIN", defaultBin);
     }
 
-    /** API 模式下的服务端地址与密钥。 */
+    /**
+     * API 模式下的服务端地址。
+     * <p>
+     * 兼容误填基础路径的情况（如填 {@code https://api.openai.com/v1} 忘了拼
+     * {@code /audio/transcriptions}），仅在路径以 {@code /v1} 结尾时自动补全。
+     */
     public static String whisperApiUrl() {
-        return env("ECHO_WHISPER_API_URL", "https://api.openai.com/v1/audio/transcriptions");
+        String raw = env("ECHO_WHISPER_API_URL", "https://api.openai.com/v1/audio/transcriptions").trim();
+        if (raw.endsWith("/v1")) {
+            return raw + "/audio/transcriptions";
+        }
+        if (raw.endsWith("/v1/")) {
+            return raw + "audio/transcriptions";
+        }
+        return raw;
     }
 
     public static String whisperApiKey() {
@@ -355,6 +367,84 @@ public final class AppConfig {
 
     public static String whisperApiModel() {
         return env("ECHO_WHISPER_API_MODEL", "whisper-1");
+    }
+
+    /**
+     * 是否要求服务端返回 {@code verbose_json}（带 segment 时间戳）。
+     * <p>
+     * OpenAI 官方与多数兼容服务支持；若某服务不支持会导致 400，可设
+     * {@code ECHO_WHISPER_VERBOSE=false} 退回纯文本模式。
+     */
+    public static boolean whisperApiVerbose() {
+        return !"false".equalsIgnoreCase(env("ECHO_WHISPER_VERBOSE", "true"));
+    }
+
+    /** 转写请求超时（秒）。长音频需要更久，默认 180 秒。 */
+    public static int whisperApiTimeoutSeconds() {
+        try {
+            return Integer.parseInt(env("ECHO_WHISPER_TIMEOUT", "180"));
+        } catch (NumberFormatException e) {
+            return 180;
+        }
+    }
+
+    /**
+     * 转写提示词（prompt）。可用于引导专有名词、标点风格，多数兼容服务支持。
+     * 为空则不发送该字段。
+     */
+    public static String whisperApiPrompt() {
+        return env("ECHO_WHISPER_PROMPT", "");
+    }
+
+    /** 转写语言（如 zh / en）。为空则自动检测。 */
+    public static String whisperApiLanguage() {
+        return env("ECHO_WHISPER_LANGUAGE", "zh");
+    }
+
+    /**
+     * API 配置是否完整可用（地址与密钥都存在）。
+     * <p>
+     * 允许「任意 OpenAI 兼容服务」：只要实现了
+     * {@code POST {base}/audio/transcriptions}（multipart/form-data，
+     * 字段 file + model），就能直接用，无需改代码。
+     * <p>
+     * 常见可用服务：
+     * <ul>
+     *   <li>OpenAI 官方：https://api.openai.com/v1/audio/transcriptions</li>
+     *   <li>Groq：https://api.groq.com/openai/v1/audio/transcriptions（model=whisper-large-v3）</li>
+     *   <li>DeepInfra：https://api.deepinfra.com/v1/openai/audio/transcriptions</li>
+     *   <li>本地 Ollama / vLLM / faster-whisper-server：http://127.0.0.1:PORT/v1/audio/transcriptions</li>
+     * </ul>
+     */
+    public static boolean isWhisperApiConfigured() {
+        String url = whisperApiUrl();
+        String key = whisperApiKey();
+        return url != null && !url.isBlank() && key != null && !key.isBlank();
+    }
+
+    /**
+     * 转写 API 的展示名（用于界面提示，不带密钥信息）。
+     */
+    public static String whisperApiDisplayName() {
+        String url = whisperApiUrl();
+        if (url.contains("openai.com")) {
+            return "OpenAI 官方";
+        }
+        if (url.contains("groq.com")) {
+            return "Groq";
+        }
+        if (url.contains("deepinfra.com")) {
+            return "DeepInfra";
+        }
+        if (url.contains("127.0.0.1") || url.contains("localhost")) {
+            return "本地 OpenAI 兼容服务";
+        }
+        try {
+            java.net.URI uri = java.net.URI.create(url);
+            return uri.getHost() == null ? "自定义 OpenAI 兼容服务" : uri.getHost();
+        } catch (Exception e) {
+            return "自定义 OpenAI 兼容服务";
+        }
     }
 
     /* ==================== 其他 ==================== */

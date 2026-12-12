@@ -6,6 +6,7 @@ import com.meeting.ui.DashboardView;
 import com.meeting.ui.LoginView;
 import com.meeting.ui.MeetingRoomView;
 import javafx.application.Application;
+import javafx.application.Platform;
 import javafx.scene.Parent;
 import javafx.scene.Scene;
 import javafx.stage.Stage;
@@ -49,8 +50,17 @@ public class MainApp extends Application {
         stage.setMinWidth(860);
         stage.setMinHeight(520);
 
-        // 用户直接点窗口右上角 × 关闭时，先释放会议室资源（倒计时/抓屏线程/FFmpeg 子进程）
-        stage.setOnCloseRequest(event -> releaseActiveRoom());
+        // 用户直接点窗口右上角 × 关闭时，先释放会议室资源（倒计时/抓屏线程/FFmpeg 子进程），
+        // 然后显式退出 JavaFX 平台。
+        //
+        // 为什么必须显式 exit：JavaFX 只在「最后一个窗口关闭」时自动 shutdown，
+        // 但只要还有任何非守护线程存活（例如被阻塞的外量子进程回调），
+        // JVM 就会一直挂着不退。这里主动 Platform.exit() 可以把退出权拿回来，
+        // 再配合下面的 halt 兜底，保证程序一定能关掉。
+        stage.setOnCloseRequest(event -> {
+            releaseActiveRoom();
+            Platform.exit();
+        });
 
         stage.show();
     }
@@ -135,6 +145,33 @@ public class MainApp extends Application {
             primaryStage.setResizable(false);
             primaryStage.centerOnScreen();
         }
+    }
+
+    /**
+     * JavaFX 平台退出时的兜底清理。
+     * <p>
+     * 正常情况下所有后台线程都是 daemon，{@link Platform#exit()} 后 JVM 会自行结束。
+     * 但若某个第三方库/原生调用遗留了非守护线程（例如被阻塞的外部进程等待），
+     * JVM 会一直挂住，用户看到的现象就是「窗口没了但进程关不掉」。
+     * <p>
+     * 这里先给正常退出 2 秒宽限，仍未结束则强制 {@code Runtime.halt}，
+     * 保证任何情况下都能关闭。
+     */
+    @Override
+    public void stop() {
+        releaseActiveRoom();
+
+        Thread watchdog = new Thread(() -> {
+            try {
+                Thread.sleep(2000);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            // 走到这里说明有非守护线程阻止了 JVM 退出，强制结束
+            Runtime.getRuntime().halt(0);
+        }, "app-exit-watchdog");
+        watchdog.setDaemon(true);
+        watchdog.start();
     }
 
     public static void main(String[] args) {

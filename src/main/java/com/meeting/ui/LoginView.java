@@ -1,7 +1,6 @@
 package com.meeting.ui;
 
 import com.meeting.config.AppConfig;
-import com.meeting.dao.DbUtil;
 import com.meeting.dao.UserDao;
 import com.meeting.model.User;
 import javafx.application.Platform;
@@ -83,9 +82,6 @@ public class LoginView extends HBox {
         }
     }
 
-    /* 数据库状态 */
-    private final Label dbStatus = new Label("检测中…");
-
     public LoginView(Consumer<User> onLoginSuccess) {
         this.onLoginSuccess = onLoginSuccess;
 
@@ -96,7 +92,6 @@ public class LoginView extends HBox {
         HBox.setHgrow(getChildren().get(0), Priority.NEVER);
         HBox.setHgrow(getChildren().get(1), Priority.ALWAYS);
 
-        checkDatabaseAsync();
     }
 
     /* =========================================================
@@ -118,14 +113,10 @@ public class LoginView extends HBox {
         sp.setMaxWidth(60);
         sp.setStyle("-fx-background-color: rgba(255,255,255,0.5);");
 
-        dbStatus.setStyle("-fx-text-fill: rgba(255,255,255,0.85); -fx-font-size: 11px;");
-        dbStatus.setWrapText(true);
-        dbStatus.setMaxWidth(260);
-
         Region spacer = new Region();
         VBox.setVgrow(spacer, Priority.ALWAYS);
 
-        VBox box = new VBox(12, title, slogan, sp, spacer, version, dbStatus);
+        VBox box = new VBox(12, title, slogan, sp, spacer, version);
         box.setAlignment(Pos.CENTER_LEFT);
         box.setPadding(new Insets(48, 36, 36, 36));
         box.setPrefWidth(330);
@@ -376,33 +367,6 @@ public class LoginView extends HBox {
         task.setOnFailed(e -> setMessage(regMessage, "注册失败：" + rootMessage(task.getException()), false));
 
         runInBackground(task);
-    }
-
-    /* =========================================================
-     *  数据库连通性检测
-     * ========================================================= */
-
-    private void checkDatabaseAsync() {
-        Task<String> task = new Task<>() {
-            @Override
-            protected String call() {
-                return DbUtil.statusMessage();
-            }
-        };
-        task.setOnSucceeded(e -> {
-            String msg = task.getValue();
-            dbStatus.setText(msg);
-            dbStatus.setStyle(DbUtil.isAvailable()
-                    ? "-fx-text-fill: #b6f0c0; -fx-font-size: 11px;"
-                    : "-fx-text-fill: #ffd0cc; -fx-font-size: 11px;");
-        });
-        task.setOnFailed(e -> dbStatus.setText("数据库状态未知"));
-        runInBackground(task);
-    }
-
-    /** 重新检测（供外部在数据库启动后调用）。 */
-    public void refreshDbStatus() {
-        checkDatabaseAsync();
     }
 
     /* =========================================================

@@ -38,10 +38,14 @@ public class LoginView extends HBox {
     private final UserDao userDao = new UserDao();
     private final Consumer<User> onLoginSuccess;
 
+    /** 关闭整个应用程序的回调（由 MainApp 注入）。 */
+    private Runnable onQuit;
+
     /* 登录表单 */
     private final TextField loginUsername = new TextField();
     private final PasswordField loginPassword = new PasswordField();
     private final Label loginMessage = new Label();
+    private Button loginBtn;
 
     /* 注册表单 */
     private final TextField regUsername = new TextField();
@@ -51,6 +55,7 @@ public class LoginView extends HBox {
     private final ComboBox<AccountType> regUserType = new ComboBox<>();
     private final Label regVipPreview = new Label();
     private final Label regMessage = new Label();
+    private Button registerBtn;
 
     /** 注册时可选的开户类型（与会员天数绑定）。 */
     public enum AccountType {
@@ -94,6 +99,16 @@ public class LoginView extends HBox {
 
     }
 
+    /**
+     * 注入「退出程序」能力。
+     * <p>
+     * 供左侧品牌区的「退出程序」按钮使用，让用户在任何环境下都能退出，
+     * 而不必依赖窗口右上角的 ×。
+     */
+    public void setOnQuit(Runnable onQuit) {
+        this.onQuit = onQuit;
+    }
+
     /* =========================================================
      *  左侧品牌区
      * ========================================================= */
@@ -109,6 +124,20 @@ public class LoginView extends HBox {
         Label version = new Label("v" + AppConfig.APP_VERSION + " · 期末实训");
         version.setStyle("-fx-text-fill: rgba(255,255,255,0.6); -fx-font-size: 12px;");
 
+        // 关闭程序按钮：避免 WSLg / 远程桌面下点窗口 × 无响应时无法退出
+        Button quitBtn = new Button("退出程序");
+        quitBtn.setStyle("-fx-background-color: rgba(255,255,255,0.15);"
+                + "-fx-text-fill: white;"
+                + "-fx-font-size: 12px;"
+                + "-fx-background-radius: 5;"
+                + "-fx-cursor: hand;"
+                + "-fx-padding: 5 14 5 14;");
+        quitBtn.setOnAction(e -> {
+            if (onQuit != null) {
+                onQuit.run();
+            }
+        });
+
         Separator sp = new Separator();
         sp.setMaxWidth(60);
         sp.setStyle("-fx-background-color: rgba(255,255,255,0.5);");
@@ -116,7 +145,7 @@ public class LoginView extends HBox {
         Region spacer = new Region();
         VBox.setVgrow(spacer, Priority.ALWAYS);
 
-        VBox box = new VBox(12, title, slogan, sp, spacer, version);
+        VBox box = new VBox(12, title, slogan, sp, spacer, version, quitBtn);
         box.setAlignment(Pos.CENTER_LEFT);
         box.setPadding(new Insets(48, 36, 36, 36));
         box.setPrefWidth(330);
@@ -184,7 +213,7 @@ public class LoginView extends HBox {
         loginMessage.setWrapText(true);
         loginMessage.setMinHeight(20);
 
-        Button loginBtn = new Button("登 录");
+        loginBtn = new Button("登 录");
         loginBtn.setMaxWidth(Double.MAX_VALUE);
         stylePrimaryButton(loginBtn);
         loginBtn.setOnAction(e -> doLogin());
@@ -236,7 +265,7 @@ public class LoginView extends HBox {
         regMessage.setWrapText(true);
         regMessage.setMinHeight(20);
 
-        Button registerBtn = new Button("注 册");
+        registerBtn = new Button("注 册");
         registerBtn.setMaxWidth(Double.MAX_VALUE);
         stylePrimaryButton(registerBtn);
         registerBtn.setOnAction(e -> doRegister());
@@ -277,6 +306,9 @@ public class LoginView extends HBox {
      * ========================================================= */
 
     private void doLogin() {
+        if (loginBtn != null && loginBtn.isDisabled()) {
+            return;
+        }
         String username = loginUsername.getText().trim();
         String password = loginPassword.getText();
 
@@ -285,6 +317,9 @@ public class LoginView extends HBox {
             return;
         }
 
+        if (loginBtn != null) {
+            loginBtn.setDisable(true);
+        }
         setMessage(loginMessage, "正在验证…", true);
         Task<User> task = new Task<>() {
             @Override
@@ -296,6 +331,9 @@ public class LoginView extends HBox {
         task.setOnSucceeded(e -> {
             User user = task.getValue();
             if (user == null) {
+                if (loginBtn != null) {
+                    loginBtn.setDisable(false);
+                }
                 setMessage(loginMessage, "用户名或密码错误。", false);
                 loginPassword.clear();
                 loginPassword.requestFocus();
@@ -306,6 +344,9 @@ public class LoginView extends HBox {
         });
 
         task.setOnFailed(e -> {
+            if (loginBtn != null) {
+                loginBtn.setDisable(false);
+            }
             Throwable ex = task.getException();
             setMessage(loginMessage, "登录失败：" + rootMessage(ex), false);
         });
@@ -318,6 +359,9 @@ public class LoginView extends HBox {
      * ========================================================= */
 
     private void doRegister() {
+        if (registerBtn != null && registerBtn.isDisabled()) {
+            return;
+        }
         String username = regUsername.getText().trim();
         String pwd1 = regPassword.getText();
         String pwd2 = regPassword2.getText();
@@ -336,6 +380,9 @@ public class LoginView extends HBox {
             return;
         }
 
+        if (registerBtn != null) {
+            registerBtn.setDisable(true);
+        }
         setMessage(regMessage, "正在注册…", true);
         AccountType accountType = regUserType.getValue();
         Task<Boolean> task = new Task<>() {
@@ -347,6 +394,9 @@ public class LoginView extends HBox {
         };
 
         task.setOnSucceeded(e -> {
+            if (registerBtn != null) {
+                registerBtn.setDisable(false);
+            }
             if (Boolean.TRUE.equals(task.getValue())) {
                 String tip = accountType == AccountType.NORMAL
                         ? "注册成功，请前往「登录」页签登录。"
@@ -364,7 +414,12 @@ public class LoginView extends HBox {
             }
         });
 
-        task.setOnFailed(e -> setMessage(regMessage, "注册失败：" + rootMessage(task.getException()), false));
+        task.setOnFailed(e -> {
+            if (registerBtn != null) {
+                registerBtn.setDisable(false);
+            }
+            setMessage(regMessage, "注册失败：" + rootMessage(task.getException()), false);
+        });
 
         runInBackground(task);
     }

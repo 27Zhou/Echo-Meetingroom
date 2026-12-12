@@ -23,6 +23,7 @@ import javafx.scene.control.Tab;
 import javafx.scene.control.TabPane;
 import javafx.scene.control.TextArea;
 import javafx.scene.image.ImageView;
+import javafx.scene.image.WritableImage;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
@@ -41,6 +42,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Zoom 风格会议室界面。
@@ -73,8 +76,8 @@ public class MeetingRoomView extends BorderPane {
      * 由 {@link #effectiveShareFps} 在运行时决定实际间隔。
      */
     private static final int SHARE_FPS = 6;
-    /** PowerShell 抓屏后端可承受的帧率（每帧约 0.8 秒）。 */
-    private static final int SHARE_FPS_SLOW = 1;
+    /** 常驻 PowerShell 抓屏后端可承受的帧率（单帧约 80~150ms）。 */
+    private static final int SHARE_FPS_SLOW = 3;
 
     /** 画中画（共享时的摄像头小窗）尺寸。 */
     private static final double PIP_WIDTH = 200;
@@ -123,7 +126,17 @@ public class MeetingRoomView extends BorderPane {
     /* ---------- 屏幕共享 ---------- */
     private ScheduledExecutorService shareExecutor;
     private ScheduledFuture<?> shareFuture;
+    private volatile ScreenCapturer activeCapturer;
     private volatile boolean sharing = false;
+
+    /* ---------- 画面帧合并与图像缓冲复用（防止 FX 队列积压与频繁 GC） ---------- */
+    private final AtomicReference<BufferedImage> pendingCanvasFrame = new AtomicReference<>();
+    private final AtomicBoolean canvasUiScheduled = new AtomicBoolean(false);
+    private WritableImage reusableCanvasImage;
+
+    private final AtomicReference<BufferedImage> pendingPipFrame = new AtomicReference<>();
+    private final AtomicBoolean pipUiScheduled = new AtomicBoolean(false);
+    private WritableImage reusablePipImage;
 
     /**
      * 主画面（大区域）。
@@ -164,6 +177,14 @@ public class MeetingRoomView extends BorderPane {
     private final FfmpegCameraPreview cameraPreview = new FfmpegCameraPreview();
     /** 预览是否已就绪（收到第一帧）。 */
     private volatile boolean previewActive = false;
+
+    /**
+     * 视图是否已进入关闭流程。
+     * <p>
+     * 关闭时必须阻断「停止共享 → 自动重启摄像头预览」这条回路，
+     * 否则会出现「关窗时又拉起一个 FFmpeg」的僵尸进程。
+     */
+    private volatile boolean disposing = false;
     /** 预览状态角标（左下角小标签）。 */
     private final Label previewBadge = new Label();
 
@@ -283,7 +304,7 @@ public class MeetingRoomView extends BorderPane {
     private Region buildCenter() {
         // ---------- 主画面 ----------
         canvas.setPreserveRatio(true);
-        canvas.setSmooth(true);
+        canvas.setSmooth(false);
         canvas.fitWidthProperty().bind(canvasHost.widthProperty().subtract(32));
         canvas.fitHeightProperty().bind(canvasHost.heightProperty().subtract(32));
 
@@ -309,17 +330,16 @@ public class MeetingRoomView extends BorderPane {
 
         // ---------- 画中画（共享时显示自己的摄像头） ----------
         pipCanvas.setPreserveRatio(true);
-        pipCanvas.setSmooth(true);
+        pipCanvas.setSmooth(false);
         pipCanvas.fitWidthProperty().bind(pipHost.widthProperty().subtract(8));
         pipCanvas.fitHeightProperty().bind(pipHost.heightProperty().subtract(8));
 
         pipHost.getChildren().add(pipCanvas);
         pipHost.setStyle("-fx-background-color: #1c1c22;"
                 + "-fx-background-radius: 8;"
-                + "-fx-border-color: #3a3a45;"
+                + "-fx-border-color: #4f5468;"
                 + "-fx-border-radius: 8;"
-                + "-fx-border-width: 1;"
-                + "-fx-effect: dropshadow(gaussian, rgba(0,0,0,0.55), 14, 0, 0, 4);");
+                + "-fx-border-width: 1.5;");
         pipHost.setVisible(false);
         pipHost.setManaged(false);
         // 右下角悬浮，尺寸固定，避免抢占主画面空间
@@ -781,10 +801,19 @@ public class MeetingRoomView extends BorderPane {
         // 抓屏后端自动选择：原生桌面用 Robot，WSL 下自动切 Windows 侧抓屏。
         // 直接用 Robot 在 WSLg 里会拿到全黑图（ScreencastHelper 加载失败），
         // 所以统一走 ScreenCapturer 屏蔽差异。
+        ScreenCapturer prev = this.activeCapturer;
+        if (prev != null) {
+            Thread prevClose = new Thread(prev::close, "screen-share-prev-close");
+            prevClose.setDaemon(true);
+            prevClose.start();
+        }
         ScreenCapturer capturer = new ScreenCapturer();
+        this.activeCapturer = capturer;
 
         sharing = true;
+        pendingCanvasFrame.set(null);
         updateShareButton(true);
+        applyStageLayout();
         canvasPlaceholder.setVisible(false);
         canvas.setVisible(true);
         // 摄像头画面不停止，转移到画中画继续显示（Zoom 的常见做法）
@@ -802,13 +831,21 @@ public class MeetingRoomView extends BorderPane {
         });
 
         // 后端探测必须发生在「定帧率」之前：WSL 下会回退到 PowerShell 抓屏，
-        // 单帧约 0.8 秒，若仍按 6 FPS 调度，任务队列会越积越长，
-        // 表现为画面越来越滞后。所以先探测，再按实际后端决定间隔。
+        // 先探测实际后端，再以 scheduleWithFixedDelay 定间隔，避免排队堆积。
         Thread bootstrap = new Thread(() -> {
             BufferedImage first = capturer.capture(SHARE_MAX_EDGE);
 
+            if (!sharing || disposing) {
+                capturer.close();
+                return;
+            }
+
             if (first == null) {
+                capturer.close();
                 Platform.runLater(() -> {
+                    if (!sharing) {
+                        return;
+                    }
                     previewBadge.setVisible(false);
                     stopScreenShare();
                     showError("无法开启屏幕共享",
@@ -824,20 +861,31 @@ public class MeetingRoomView extends BorderPane {
 
             // 首帧直接上屏，用户立刻能看到内容
             Platform.runLater(() -> {
-                canvas.setImage(SwingFXUtils.toFXImage(first, null));
+                if (!sharing || disposing) {
+                    return;
+                }
+                showOnCanvas(first);
                 previewBadge.setText("🖥 屏幕共享 · " + capturer.backendDescription());
                 previewBadge.setVisible(true);
+                applyStageLayout();
                 appendChat("系统", "屏幕共享中。");
             });
 
-            // 探测完成后再按真实后端启动周期任务
+            // 探测完成后再按真实后端启动周期任务（FixedDelay 保证上一帧处理完才拍下一帧）
             long interval = shareIntervalMs(capturer);
-            shareFuture = shareExecutor.scheduleAtFixedRate(() -> {
-                if (!sharing) {
+            ScheduledExecutorService exec = this.shareExecutor;
+            if (exec == null || exec.isShutdown() || !sharing || disposing) {
+                return;
+            }
+            shareFuture = exec.scheduleWithFixedDelay(() -> {
+                if (!sharing || disposing) {
                     return;
                 }
                 try {
                     BufferedImage frame = capturer.capture(SHARE_MAX_EDGE);
+                    if (!sharing || disposing) {
+                        return;
+                    }
                     if (frame == null) {
                         Platform.runLater(() -> {
                             appendChat("系统", "当前环境无法抓取屏幕画面，已停止共享。");
@@ -845,15 +893,14 @@ public class MeetingRoomView extends BorderPane {
                         });
                         return;
                     }
-                    Platform.runLater(() ->
-                            canvas.setImage(SwingFXUtils.toFXImage(frame, null)));
+                    scheduleCanvasFrame(frame, true);
                 } catch (Throwable ex) {
                     Platform.runLater(() -> {
                         appendChat("系统", "抓屏失败：" + ex.getMessage());
                         stopScreenShare();
                     });
                 }
-            }, 0, interval, TimeUnit.MILLISECONDS);
+            }, interval, interval, TimeUnit.MILLISECONDS);
         }, "screen-share-bootstrap");
         bootstrap.setDaemon(true);
         bootstrap.start();
@@ -863,8 +910,7 @@ public class MeetingRoomView extends BorderPane {
      * 根据抓屏后端决定帧间隔。
      * <p>
      * Robot 后端几毫秒就能出图，用 {@link #SHARE_FPS}；
-     * PowerShell 后端单帧约 0.8 秒，若还用 6 FPS 会让任务队列越积越长，
-     * 界面表现为「越切越卡、越卡越旧」，因此降到 {@link #SHARE_FPS_SLOW}。
+     * PowerShell 常驻后端降到 {@link #SHARE_FPS_SLOW}，配合 FixedDelay 防止堆积。
      */
     private long shareIntervalMs(ScreenCapturer capturer) {
         int fps = capturer.backend() == ScreenCapturer.Backend.WINDOWS_POWERSHELL
@@ -874,6 +920,8 @@ public class MeetingRoomView extends BorderPane {
 
     private void stopScreenShare() {
         sharing = false;
+        pendingCanvasFrame.set(null);
+        pendingPipFrame.set(null);
         if (shareFuture != null) {
             shareFuture.cancel(true);
             shareFuture = null;
@@ -882,11 +930,22 @@ public class MeetingRoomView extends BorderPane {
             shareExecutor.shutdownNow();
             shareExecutor = null;
         }
+        ScreenCapturer c = this.activeCapturer;
+        this.activeCapturer = null;
+        if (c != null) {
+            Thread closeCapturer = new Thread(c::close, "screen-share-close");
+            closeCapturer.setDaemon(true);
+            closeCapturer.start();
+        }
         // 共享结束后，若摄像头仍开启则恢复预览
-        if (camOn) {
+        // 注意：关闭流程中不能恢复，否则会重新拉起 FFmpeg
+        if (camOn && !disposing) {
             Platform.runLater(this::startCameraPreview);
         }
         Platform.runLater(() -> {
+            if (sharing) {
+                return;
+            }
             canvas.setImage(null);
             pipCanvas.setImage(null);
             updateShareButton(false);
@@ -900,6 +959,7 @@ public class MeetingRoomView extends BorderPane {
     }
 
     private void updateCanvasPlaceholder() {
+        applyStageLayout();
         boolean hasImage = canvas.getImage() != null;
         canvasPlaceholder.setVisible(!hasImage);
         canvas.setVisible(hasImage);
@@ -909,7 +969,7 @@ public class MeetingRoomView extends BorderPane {
             previewBadge.setVisible(true);
             return;
         }
-        if (previewActive) {
+        if (previewActive && camOn) {
             previewBadge.setText("📹 摄像头" + (micOn ? "" : " · 已静音"));
             previewBadge.setVisible(true);
             return;
@@ -921,7 +981,6 @@ public class MeetingRoomView extends BorderPane {
         } else {
             canvasPlaceholder.setText("正在连接摄像头…");
         }
-        applyStageLayout();
     }
 
     /* =========================================================
@@ -936,6 +995,10 @@ public class MeetingRoomView extends BorderPane {
      * 与录制互不干扰，可同时运行。
      */
     private void startCameraPreview() {
+        // 关闭流程中不得再拉起新进程
+        if (disposing) {
+            return;
+        }
         if (cameraPreview.isRunning()) {
             return;
         }
@@ -951,9 +1014,15 @@ public class MeetingRoomView extends BorderPane {
         }
 
         Thread t = new Thread(() -> {
+            if (disposing || !camOn) {
+                return;
+            }
             try {
                 cameraPreview.start(this::onPreviewFrame, this::onPreviewLog);
             } catch (Exception e) {
+                if (disposing || !camOn) {
+                    return;
+                }
                 final String msg = e.getMessage() == null ? e.toString() : e.getMessage();
                 Platform.runLater(() -> {
                     previewActive = false;
@@ -968,23 +1037,81 @@ public class MeetingRoomView extends BorderPane {
         t.start();
     }
 
-    /** 收到一帧画面（后台线程）→ 切到 FX 线程贴图。 */
+    /** 收到一帧画面（后台线程）→ 合并最新帧并在 FX 线程贴图（防止积压）。 */
     private void onPreviewFrame(BufferedImage frame) {
-        javafx.scene.image.Image fx = SwingFXUtils.toFXImage(frame, null);
+        if (disposing || !camOn || frame == null) {
+            return;
+        }
+        if (sharing) {
+            schedulePipFrame(frame);
+        } else {
+            scheduleCanvasFrame(frame, false);
+        }
+    }
+
+    /** 将画面投递到主画布（同一时间最多排队 1 次 runLater，旧帧自动覆盖）。 */
+    private void scheduleCanvasFrame(BufferedImage frame, boolean fromShare) {
+        pendingCanvasFrame.set(frame);
+        if (!canvasUiScheduled.compareAndSet(false, true)) {
+            return;
+        }
         Platform.runLater(() -> {
-            if (sharing) {
-                // 共享期间摄像头缩小到画中画，主画面留给共享内容
-                pipCanvas.setImage(fx);
-            } else {
-                canvas.setImage(fx);
+            canvasUiScheduled.set(false);
+            BufferedImage latest = pendingCanvasFrame.getAndSet(null);
+            if (latest == null || disposing) {
+                return;
             }
-            if (!previewActive) {
+            if (fromShare != sharing) {
+                return;
+            }
+            if (!fromShare && !camOn) {
+                return;
+            }
+            showOnCanvas(latest);
+            if (!fromShare && !previewActive) {
                 previewActive = true;
                 updateCanvasPlaceholder();
-            } else {
-                applyStageLayout();
             }
         });
+    }
+
+    /** 将摄像头画面投递到画中画（同一时间最多排队 1 次 runLater）。 */
+    private void schedulePipFrame(BufferedImage frame) {
+        pendingPipFrame.set(frame);
+        if (!pipUiScheduled.compareAndSet(false, true)) {
+            return;
+        }
+        Platform.runLater(() -> {
+            pipUiScheduled.set(false);
+            BufferedImage latest = pendingPipFrame.getAndSet(null);
+            if (latest == null || disposing || !sharing || !camOn) {
+                return;
+            }
+            reusablePipImage = toReusableFxImage(latest, reusablePipImage);
+            if (pipCanvas.getImage() != reusablePipImage) {
+                pipCanvas.setImage(reusablePipImage);
+            }
+            if (!previewActive || !pipHost.isVisible()) {
+                previewActive = true;
+                updateCanvasPlaceholder();
+            }
+        });
+    }
+
+    private void showOnCanvas(BufferedImage frame) {
+        reusableCanvasImage = toReusableFxImage(frame, reusableCanvasImage);
+        if (canvas.getImage() != reusableCanvasImage) {
+            canvas.setImage(reusableCanvasImage);
+        }
+    }
+
+    private WritableImage toReusableFxImage(BufferedImage src, WritableImage reusable) {
+        if (reusable != null
+                && (int) reusable.getWidth() == src.getWidth()
+                && (int) reusable.getHeight() == src.getHeight()) {
+            return SwingFXUtils.toFXImage(src, reusable);
+        }
+        return SwingFXUtils.toFXImage(src, null);
     }
 
     private void onPreviewLog(String line) {
@@ -995,11 +1122,24 @@ public class MeetingRoomView extends BorderPane {
         }
     }
 
-    /** 停止摄像头预览并清空画面（若正在屏幕共享则不动画面）。 */
+    /** 停止摄像头预览并清空画面（异步回收 FFmpeg，绝不阻塞 FX 线程）。 */
     private void stopCameraPreview() {
         previewActive = false;
-        cameraPreview.stop();
+        pendingPipFrame.set(null);
+        if (!sharing) {
+            pendingCanvasFrame.set(null);
+        }
+        Thread stopThread = new Thread(() -> {
+            try {
+                cameraPreview.stop();
+            } catch (Exception ignored) {
+            }
+        }, "camera-preview-stop");
+        stopThread.setDaemon(true);
+        stopThread.start();
+
         Platform.runLater(() -> {
+            pipCanvas.setImage(null);
             if (!sharing) {
                 canvas.setImage(null);
             }
@@ -1643,6 +1783,9 @@ public class MeetingRoomView extends BorderPane {
         micBtn.setText(micOn ? "🎤 麦克风" : "🎤 已静音");
         micBtn.setStyle(toolButtonStyle(micOn));
         appendChat("系统", micOn ? "麦克风已开启" : "麦克风已静音");
+        if (!sharing && previewActive) {
+            updateCanvasPlaceholder();
+        }
     }
 
     private void toggleCamera() {
@@ -1702,6 +1845,8 @@ public class MeetingRoomView extends BorderPane {
 
     /** 释放所有资源并回到主界面。 */
     private void exitRoom() {
+        // 先标记关闭中：阻断 stopScreenShare -> startCameraPreview 回路
+        disposing = true;
         stopCountdown();
         stopScreenShare();
         stopCameraPreview();
@@ -1751,28 +1896,78 @@ public class MeetingRoomView extends BorderPane {
     /**
      * 窗口意外关闭时的兜底清理（由 MainApp 调用）。
      * <p>
-     * 这里必须尽量快，因为窗口正在关闭，不能无限等 FFmpeg；
-     * 给一段有限的优雅停止时间，超时就 abort。
+     * <b>关键设计</b>：本方法通常在 <b>JavaFX 应用线程</b>上被调用
+     * （{@code stage.setOnCloseRequest} 的回调就是这个线程）。
+     * 而下面每一步都可能耗时：
+     * <ul>
+     *   <li>{@code cameraPreview.stop()} 要等 FFmpeg 退出，最多 3 秒；</li>
+     *   <li>{@code ffmpegService.stopRecording()} 要等 MP4 写完 moov，可能十几秒；</li>
+     * </ul>
+     * 如果在 FX 线程上直接执行，用户点了窗口右上角的 × 之后，
+     * 窗口会「卡住不消失」——表现就是「关不掉」。
+     * <p>
+     * 因此这里拆成两步：
+     * <ol>
+     *   <li>先在 FX 线程上做纯 UI 的同步停止（计时器、定时任务），这些是毫秒级的；</li>
+     *   <li>把所有耗时的子进程收尾丢到后台守护线程，<b>不等待</b>它完成。</li>
+     * </ol>
+     * 进程退出由 {@code MainApp.stop()} 里的看门狗兜底，
+     * 即使 FFmpeg 收尾没跑完，JVM 也会在 2 秒后被强制结束。
      */
     public void shutdown() {
+        // 标记进入关闭流程：阻断「停共享 → 重启预览」这条回路
+        disposing = true;
+        pendingCanvasFrame.set(null);
+        pendingPipFrame.set(null);
+
+        // ---------- 1. 毫秒级的同步停止（必须在 FX 线程） ----------
         stopCountdown();
-        stopScreenShare();
-        // 预览进程必须显式停，否则会留下孤儿 FFmpeg（占用摄像头）
-        previewActive = false;
-        cameraPreview.stop();
         if (recordClockTimeline != null) {
             recordClockTimeline.stop();
             recordClockTimeline = null;
         }
-        if (session != null) {
-            try {
-                ffmpegService.stopRecording(session);
-            } catch (Exception e) {
-                ffmpegService.abort(session);
-            } finally {
-                session = null;
-            }
+        if (shareFuture != null) {
+            shareFuture.cancel(true);
+            shareFuture = null;
         }
+        if (shareExecutor != null) {
+            shareExecutor.shutdownNow();
+            shareExecutor = null;
+        }
+        sharing = false;
+
+        // ---------- 2. 耗时的子进程收尾丢到后台，不阻塞 FX 线程 ----------
+        final FfmpegService.RecordingSession s = this.session;
+        final ScreenCapturer capturer = this.activeCapturer;
+        this.session = null;
+        this.activeCapturer = null;
+        this.previewActive = false;
+
+        Thread cleanup = new Thread(() -> {
+            // 先停抓屏与预览（释放摄像头），再停录制（写完 moov）
+            if (capturer != null) {
+                try {
+                    capturer.close();
+                } catch (Exception ignored) {
+                }
+            }
+            try {
+                cameraPreview.stop();
+            } catch (Exception ignored) {
+            }
+            if (s != null) {
+                try {
+                    ffmpegService.stopRecording(s);
+                } catch (Exception e) {
+                    try {
+                        ffmpegService.abort(s);
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }, "room-shutdown-cleanup");
+        cleanup.setDaemon(true);
+        cleanup.start();
     }
 
     private void showError(String title, String content) {

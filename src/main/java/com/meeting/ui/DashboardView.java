@@ -43,6 +43,9 @@ public class DashboardView extends BorderPane {
     private final User currentUser;
     private final Runnable onLogout;
 
+    /** 关闭整个应用程序的回调（由 MainApp 注入）。 */
+    private Runnable onQuit;
+
     /* 会议视图切换回调（由 MainApp 注入，避免 UI 层反向依赖） */
     private Consumer<Parent> onEnterMeeting;
     private Runnable onBackToHome;
@@ -76,6 +79,16 @@ public class DashboardView extends BorderPane {
     public void setMeetingNavigation(Consumer<Parent> onEnterMeeting, Runnable onBackToHome) {
         this.onEnterMeeting = onEnterMeeting;
         this.onBackToHome = onBackToHome;
+    }
+
+    /**
+     * 注入「关闭程序」能力。
+     * <p>
+     * 供顶栏的「关闭程序」按钮使用，避免在 WSLg / 远程桌面等环境下
+     * 点窗口右上角 × 无响应时无法退出。
+     */
+    public void setOnQuit(Runnable onQuit) {
+        this.onQuit = onQuit;
     }
 
     /* =========================================================
@@ -124,7 +137,24 @@ public class DashboardView extends BorderPane {
                 + "-fx-padding: 5 12 5 12;");
         logoutBtn.setOnAction(e -> onLogout.run());
 
-        HBox bar = new HBox(12, brand, spacer, typeBadge, userInfo, rechargeBtn, logoutBtn);
+        // 「关闭程序」：不依赖窗口右上角的 ×，
+        // 避免某些环境（WSLg / 远程桌面）点 × 无响应时无法退出。
+        Button quitBtn = new Button("关闭程序");
+        quitBtn.setStyle("-fx-background-color: transparent;"
+                + "-fx-border-color: #e8b4b4;"
+                + "-fx-border-radius: 5;"
+                + "-fx-text-fill: #c0453f;"
+                + "-fx-font-size: 12px;"
+                + "-fx-cursor: hand;"
+                + "-fx-padding: 5 12 5 12;");
+        quitBtn.setOnAction(e -> {
+            if (onQuit != null) {
+                onQuit.run();
+            }
+        });
+
+        HBox bar = new HBox(12, brand, spacer, typeBadge, userInfo,
+                rechargeBtn, logoutBtn, quitBtn);
         bar.setAlignment(Pos.CENTER_LEFT);
         bar.setPadding(new Insets(12, 20, 12, 20));
         bar.setStyle("-fx-background-color: white;"
@@ -264,25 +294,22 @@ public class DashboardView extends BorderPane {
         card.setAlignment(Pos.CENTER_LEFT);
         card.setPrefWidth(430);
         card.setPrefHeight(96);
-        card.setStyle("-fx-background-color: white;"
+        String baseStyle = "-fx-background-color: white;"
                 + "-fx-background-radius: 10;"
                 + "-fx-border-color: #e6e9f2;"
                 + "-fx-border-radius: 10;"
-                + "-fx-border-width: 1;"
-                + "-fx-cursor: hand;");
-        card.setOnMouseEntered(e -> card.setStyle("-fx-background-color: white;"
+                + "-fx-border-width: 1.5;"
+                + "-fx-cursor: hand;";
+        String hoverStyle = "-fx-background-color: #f8faff;"
                 + "-fx-background-radius: 10;"
                 + "-fx-border-color: " + color + ";"
                 + "-fx-border-radius: 10;"
-                + "-fx-border-width: 2;"
-                + "-fx-cursor: hand;"
-                + "-fx-effect: dropshadow(gaussian, rgba(0,0,0,0.10), 10, 0, 0, 3);"));
-        card.setOnMouseExited(e -> card.setStyle("-fx-background-color: white;"
-                + "-fx-background-radius: 10;"
-                + "-fx-border-color: #e6e9f2;"
-                + "-fx-border-radius: 10;"
-                + "-fx-border-width: 1;"
-                + "-fx-cursor: hand;"));
+                + "-fx-border-width: 1.5;"
+                + "-fx-cursor: hand;";
+        card.setStyle(baseStyle);
+        // 保持恒定边框宽度并去掉软件阴影，避免 WSLg 悬停触发重排与高斯模糊卡顿
+        card.setOnMouseEntered(e -> card.setStyle(hoverStyle));
+        card.setOnMouseExited(e -> card.setStyle(baseStyle));
         card.setOnMouseClicked(e -> action.run());
         return card;
     }
@@ -376,7 +403,10 @@ public class DashboardView extends BorderPane {
             return;
         }
 
-        String title = titleField.getText() == null ? "加入的会议" : titleField.getText().trim();
+        String title = titleField.getText() == null ? "" : titleField.getText().trim();
+        if (title.isEmpty()) {
+            title = "加入的会议";
+        }
         int minutes = durationBox.getValue() == null ? 15 : durationBox.getValue();
         enterMeetingRoom(title, minutes);
     }

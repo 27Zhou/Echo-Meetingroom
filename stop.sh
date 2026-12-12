@@ -55,10 +55,30 @@ find_app_pids() {
   pgrep -f "$ROOT.*com\.meeting\.MainApp" 2>/dev/null
 }
 
-# 找出本项目产生的 FFmpeg 子进程（只匹配本项目数据目录，不误伤其它 ffmpeg）
+# 找出本项目产生的 FFmpeg 子进程。
+#
+# 本项目会用两种 FFmpeg 命令：
+#   1) 录制   … -f mp4  <项目>/data/videos/xxx.mp4
+#   2) 预览   … -f mjpeg tcp://127.0.0.1:PORT
+# 两者的共同点是都带 data/videos 或 tcp://127.0.0.1，因此不能只匹配项目目录名
+# （预览进程的命令行里根本没有项目名，会漏杀 → 关掉应用后摄像头仍被占用）。
 find_ffmpeg_pids() {
-  pgrep -f "ffmpeg.*$(basename "$ROOT")" 2>/dev/null || \
-  pgrep -f "ffmpeg.*data/videos" 2>/dev/null
+  local base self
+  base="$(basename "$ROOT")"
+  self=$$
+  {
+    pgrep -f "ffmpeg.*${base}" 2>/dev/null
+    pgrep -f "ffmpeg.*data/videos" 2>/dev/null
+    pgrep -f "ffmpeg.*tcp://127\.0\.0\.1" 2>/dev/null
+    pgrep -f "ffmpeg.*-f mjpeg" 2>/dev/null
+  } | sort -un | while read -r pid; do
+    # 排除自身与此刻已退出的 pid，只留真实存活的 ffmpeg
+    [ "$pid" = "$self" ] && continue
+    if [ -r "/proc/$pid/cmdline" ] && \
+       tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "ffmpeg"; then
+      echo "$pid"
+    fi
+  done
 }
 
 # ---------------------------- 状态查询 --------------------------------------

@@ -397,16 +397,24 @@ public class MeetingQueryView extends BorderPane {
                 ? m.getSummaryText()
                 : "（本次会议尚未生成纪要）\n\n可点击上方「🎙 重新转写」基于音频/视频生成。");
 
-        boolean hasMedia = existsRelative(m.getAudioPath()) || existsRelative(m.getVideoPath());
-        retranscribeBtn.setDisable(working || !hasMedia);
-        exportBtn.setDisable(working || !m.hasTranscript());
-        openDirBtn.setDisable(working || (!hasMedia && !m.hasTranscript()));
+        refreshDetailButtons(m);
     }
 
     private void setDetailActionsEnabled(boolean enabled) {
         retranscribeBtn.setDisable(!enabled);
         exportBtn.setDisable(!enabled);
         openDirBtn.setDisable(!enabled);
+    }
+
+    private void refreshDetailButtons(Meeting m) {
+        if (working || m == null) {
+            setDetailActionsEnabled(false);
+            return;
+        }
+        boolean hasMedia = existsRelative(m.getAudioPath()) || existsRelative(m.getVideoPath());
+        retranscribeBtn.setDisable(!hasMedia);
+        exportBtn.setDisable(!m.hasTranscript());
+        openDirBtn.setDisable(!hasMedia && !m.hasTranscript());
     }
 
     private Meeting selectedMeeting() {
@@ -635,7 +643,7 @@ public class MeetingQueryView extends BorderPane {
             }
         };
         openTask.setOnSucceeded(e -> {
-            openDirBtn.setDisable(false);
+            refreshDetailButtons(selectedMeeting());
             boolean opened = Boolean.TRUE.equals(openTask.getValue());
             showAlert(Alert.AlertType.INFORMATION,
                     opened ? "已打开目录" : "目录路径",
@@ -647,7 +655,7 @@ public class MeetingQueryView extends BorderPane {
                     + "\n纪要目录：" + AppConfig.summaryDir().toAbsolutePath());
         });
         openTask.setOnFailed(e -> {
-            openDirBtn.setDisable(false);
+            refreshDetailButtons(selectedMeeting());
             showAlert(Alert.AlertType.INFORMATION, "目录路径",
                     "无法自动打开文件管理器，请手动前往：\n\n" + shown);
         });
@@ -781,12 +789,7 @@ public class MeetingQueryView extends BorderPane {
         if (isWorking) {
             setDetailActionsEnabled(false);
         } else {
-            Meeting m = selectedMeeting();
-            boolean hasMedia = m != null
-                    && (existsRelative(m.getAudioPath()) || existsRelative(m.getVideoPath()));
-            retranscribeBtn.setDisable(!hasMedia);
-            exportBtn.setDisable(m == null || !m.hasTranscript());
-            openDirBtn.setDisable(m == null || (!hasMedia && !m.hasTranscript()));
+            refreshDetailButtons(selectedMeeting());
         }
     }
 

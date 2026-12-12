@@ -11,6 +11,7 @@ import java.net.Socket;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import javax.imageio.ImageIO;
 
@@ -44,20 +45,28 @@ import javax.imageio.ImageIO;
 public class FfmpegCameraPreview {
 
     /** 预览分辨率上限（宽），太高会明显吃 CPU 且对预览无意义。 */
-    private static final int PREVIEW_MAX_WIDTH = 640;
-    /** 预览帧率，够流畅又不费 CPU。 */
-    private static final int PREVIEW_FPS = 12;
+    private static final int PREVIEW_MAX_WIDTH = 480;
+    /** 预览帧率，兼顾流畅度与录制/UI 资源占用。 */
+    private static final int PREVIEW_FPS = 10;
+    /** TCP 流每次批量读取的缓冲区大小。 */
+    private static final int READ_BUFFER_BYTES = 64 * 1024;
     /** 单帧最大字节数保护，防止解析错乱时无限增长。 */
     private static final int MAX_FRAME_BYTES = 8 * 1024 * 1024;
 
     /** 是否正在预览。 */
     private final AtomicBoolean running = new AtomicBoolean(false);
+    /** 启停串行锁，避免快速开关摄像头时 start/stop 竞态。 */
+    private final Object lifecycleLock = new Object();
+    /** 最新一帧待解码的 JPEG 字节，仅保留最新帧防止堆积卡顿。 */
+    private final AtomicReference<byte[]> latestJpeg = new AtomicReference<>();
+    private final Object decodeLock = new Object();
 
     private Process ffmpegProcess;
     private ServerSocket serverSocket;
     private Socket clientSocket;
     private Thread acceptThread;
     private Thread readThread;
+    private Thread decodeThread;
 
     private volatile Consumer<BufferedImage> frameSink;
     private volatile Consumer<String> logSink;
@@ -70,69 +79,93 @@ public class FfmpegCameraPreview {
      * @throws IOException 端口占用或 FFmpeg 启动失败
      */
     public void start(Consumer<BufferedImage> onFrame, Consumer<String> onLog) throws IOException {
-        if (running.get()) {
-            return;
+        synchronized (lifecycleLock) {
+            if (running.get()) {
+                return;
+            }
+            this.frameSink = onFrame;
+            this.logSink = onLog;
+            this.latestJpeg.set(null);
+
+            // 1. 先占一个空闲端口，FFmpeg 主动连过来
+            serverSocket = new ServerSocket(0);
+            serverSocket.setSoTimeout(10_000);
+            int port = serverSocket.getLocalPort();
+            log("[预览] 本地端口 " + port);
+
+            // 2. 构造 FFmpeg 命令
+            List<String> cmd = buildPreviewCommand(port);
+            log("[预览] 命令：" + String.join(" ", cmd));
+
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            pb.redirectErrorStream(true);
+            ffmpegProcess = pb.start();
+
+            // 3. FFmpeg 的日志单独一个线程读掉，否则管道写满会卡住它
+            startLogDrain(ffmpegProcess);
+
+            running.set(true);
+
+            // 4. 解码线程与 TCP 收帧解耦：始终只解码最新一帧，丢弃积压旧帧
+            decodeThread = new Thread(this::decodeLoop, "camera-preview-decode");
+            decodeThread.setDaemon(true);
+            decodeThread.start();
+
+            // 5. 等待 FFmpeg 连入并持续收帧
+            acceptThread = new Thread(this::acceptLoop, "camera-preview-accept");
+            acceptThread.setDaemon(true);
+            acceptThread.start();
         }
-        this.frameSink = onFrame;
-        this.logSink = onLog;
-
-        // 1. 先占一个空闲端口，FFmpeg 主动连过来
-        serverSocket = new ServerSocket(0);
-        serverSocket.setSoTimeout(10_000);
-        int port = serverSocket.getLocalPort();
-        log("[预览] 本地端口 " + port);
-
-        // 2. 构造 FFmpeg 命令
-        List<String> cmd = buildPreviewCommand(port);
-        log("[预览] 命令：" + String.join(" ", cmd));
-
-        ProcessBuilder pb = new ProcessBuilder(cmd);
-        pb.redirectErrorStream(true);
-        ffmpegProcess = pb.start();
-
-        // 3. FFmpeg 的日志单独一个线程读掉，否则管道写满会卡住它
-        startLogDrain(ffmpegProcess);
-
-        running.set(true);
-
-        // 4. 等待 FFmpeg 连入并持续收帧
-        acceptThread = new Thread(this::acceptLoop, "camera-preview-accept");
-        acceptThread.setDaemon(true);
-        acceptThread.start();
     }
 
     /** 停止预览并回收所有资源（幂等，可重复调用）。 */
     public void stop() {
-        if (!running.getAndSet(false)) {
-            return;
-        }
-        log("[预览] 正在停止…");
+        synchronized (lifecycleLock) {
+            if (!running.getAndSet(false)) {
+                return;
+            }
+            log("[预览] 正在停止…");
 
-        closeQuietly(clientSocket);
-        closeQuietly(serverSocket);
+            latestJpeg.set(null);
+            synchronized (decodeLock) {
+                decodeLock.notifyAll();
+            }
 
-        if (ffmpegProcess != null) {
-            ffmpegProcess.destroy();
-            try {
-                if (!ffmpegProcess.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)) {
+            // 先断开 socket：FFmpeg 写不进去会自己退出，比等它超时快得多
+            closeQuietly(clientSocket);
+            closeQuietly(serverSocket);
+            clientSocket = null;
+            serverSocket = null;
+
+            if (ffmpegProcess != null) {
+                ffmpegProcess.destroy();
+                try {
+                    // 预览进程无状态可丢失，给它 800ms 收尾即可，
+                    // 超时直接强杀——避免关窗或开关摄像头时卡住。
+                    if (!ffmpegProcess.waitFor(800, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                        ffmpegProcess.destroyForcibly();
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
                     ffmpegProcess.destroyForcibly();
                 }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                ffmpegProcess.destroyForcibly();
+                ffmpegProcess = null;
             }
-            ffmpegProcess = null;
-        }
 
-        if (acceptThread != null) {
-            acceptThread.interrupt();
-            acceptThread = null;
+            if (acceptThread != null) {
+                acceptThread.interrupt();
+                acceptThread = null;
+            }
+            if (readThread != null) {
+                readThread.interrupt();
+                readThread = null;
+            }
+            if (decodeThread != null) {
+                decodeThread.interrupt();
+                decodeThread = null;
+            }
+            log("[预览] 已停止");
         }
-        if (readThread != null) {
-            readThread.interrupt();
-            readThread = null;
-        }
-        log("[预览] 已停止");
     }
 
     public boolean isRunning() {
@@ -158,6 +191,10 @@ public class FfmpegCameraPreview {
         cmd.add("-hide_banner");
         cmd.add("-loglevel");
         cmd.add("error");
+        cmd.add("-fflags");
+        cmd.add("nobuffer");
+        cmd.add("-flags");
+        cmd.add("low_delay");
 
         String cam = effectiveCameraDevice();
 
@@ -193,9 +230,11 @@ public class FfmpegCameraPreview {
         cmd.add("-c:v");
         cmd.add("mjpeg");
         cmd.add("-q:v");
-        cmd.add("5");
+        cmd.add("6");
         cmd.add("-r");
         cmd.add(String.valueOf(PREVIEW_FPS));
+        cmd.add("-flush_packets");
+        cmd.add("1");
         cmd.add("-f");
         cmd.add("mjpeg");
         cmd.add("tcp://127.0.0.1:" + port);
@@ -215,13 +254,23 @@ public class FfmpegCameraPreview {
             log("[预览] 等待 FFmpeg 连接…");
             clientSocket = serverSocket.accept();
             clientSocket.setSoTimeout(15_000);
+            clientSocket.setTcpNoDelay(true);
+            clientSocket.setReceiveBufferSize(256 * 1024);
             log("[预览] 已连接，开始接收画面");
             readThread = new Thread(() -> readFrames(clientSocket), "camera-preview-read");
             readThread.setDaemon(true);
             readThread.start();
         } catch (IOException e) {
-            if (running.get()) {
+            if (running.getAndSet(false)) {
                 log("[预览] 连接失败：" + e.getMessage());
+                synchronized (decodeLock) {
+                    decodeLock.notifyAll();
+                }
+                closeQuietly(serverSocket);
+                Process p = ffmpegProcess;
+                if (p != null) {
+                    p.destroyForcibly();
+                }
             }
         }
     }
@@ -234,34 +283,63 @@ public class FfmpegCameraPreview {
      */
     private void readFrames(Socket socket) {
         try (InputStream in = socket.getInputStream()) {
-            ByteArrayOutputStream frame = new ByteArrayOutputStream(256 * 1024);
+            ByteArrayOutputStream frame = new ByteArrayOutputStream(128 * 1024);
+            byte[] buf = new byte[READ_BUFFER_BYTES];
             boolean inFrame = false;
             int prev = -1;
 
-            int b;
-            while (running.get() && (b = in.read()) != -1) {
-                if (!inFrame) {
-                    // 找 SOI：FF D8
-                    if (prev == 0xFF && b == 0xD8) {
-                        inFrame = true;
-                        frame.reset();
-                        frame.write(0xFF);
-                        frame.write(0xD8);
-                    }
-                } else {
-                    frame.write(b);
-                    // 找 EOI：FF D9
-                    if (prev == 0xFF && b == 0xD9) {
-                        inFrame = false;
-                        emitFrame(frame.toByteArray());
-                        frame.reset();
-                    } else if (frame.size() > MAX_FRAME_BYTES) {
-                        // 数据错乱保护：丢弃当前帧重新同步
-                        inFrame = false;
-                        frame.reset();
+            int n;
+            while (running.get() && (n = in.read(buf)) != -1) {
+                int i = 0;
+                while (i < n) {
+                    if (!inFrame) {
+                        // 扫描 SOI：FF D8
+                        int b = buf[i] & 0xFF;
+                        if (prev == 0xFF && b == 0xD8) {
+                            inFrame = true;
+                            frame.reset();
+                            frame.write(0xFF);
+                            frame.write(0xD8);
+                        }
+                        prev = b;
+                        i++;
+                    } else {
+                        // 在缓冲区内批量前扫直到遇到 EOI（FF D9）或缓冲区末尾
+                        int chunkStart = i;
+                        boolean closed = false;
+                        boolean overflow = false;
+                        while (i < n) {
+                            int b = buf[i] & 0xFF;
+                            if (prev == 0xFF && b == 0xD9) {
+                                int len = i - chunkStart + 1;
+                                if (frame.size() + len <= MAX_FRAME_BYTES) {
+                                    frame.write(buf, chunkStart, len);
+                                    enqueueLatestFrame(frame.toByteArray());
+                                }
+                                frame.reset();
+                                inFrame = false;
+                                prev = b;
+                                i++;
+                                closed = true;
+                                break;
+                            }
+                            if (frame.size() + (i - chunkStart + 1) > MAX_FRAME_BYTES) {
+                                // 数据错乱保护：丢弃当前帧重新同步
+                                frame.reset();
+                                inFrame = false;
+                                prev = b;
+                                i++;
+                                overflow = true;
+                                break;
+                            }
+                            prev = b;
+                            i++;
+                        }
+                        if (!closed && !overflow && i > chunkStart) {
+                            frame.write(buf, chunkStart, i - chunkStart);
+                        }
                     }
                 }
-                prev = b;
             }
             log("[预览] 数据流结束");
         } catch (IOException e) {
@@ -269,7 +347,41 @@ public class FfmpegCameraPreview {
                 log("[预览] 读取中断：" + e.getMessage());
             }
         } finally {
+            running.set(false);
+            synchronized (decodeLock) {
+                decodeLock.notifyAll();
+            }
             closeQuietly(socket);
+        }
+    }
+
+    private void enqueueLatestFrame(byte[] jpeg) {
+        latestJpeg.set(jpeg);
+        synchronized (decodeLock) {
+            decodeLock.notifyAll();
+        }
+    }
+
+    private void decodeLoop() {
+        while (running.get()) {
+            byte[] jpeg = latestJpeg.getAndSet(null);
+            if (jpeg == null) {
+                synchronized (decodeLock) {
+                    jpeg = latestJpeg.getAndSet(null);
+                    if (jpeg == null && running.get()) {
+                        try {
+                            decodeLock.wait(200);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
+            if (jpeg != null && running.get()) {
+                emitFrame(jpeg);
+            }
         }
     }
 

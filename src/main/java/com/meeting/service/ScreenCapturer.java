@@ -82,9 +82,8 @@ public class ScreenCapturer {
         closed = true;
         // 先强杀可能阻塞在 readLine() 的 PowerShell 进程，立刻打断管道，避免 winLock 死锁
         Process proc = activeWinProcess;
-        if (proc != null && proc.isAlive()) {
-            proc.destroyForcibly();
-        }
+        activeWinProcess = null;
+        ProcessCleanup.terminateNow(proc, 1000);
         synchronized (winLock) {
             stopWindowsWorkerLocked();
         }
@@ -274,10 +273,11 @@ public class ScreenCapturer {
                     + "[Console]::Out.WriteLine('OK'); [Console]::Out.Flush() "
                     + "}";
 
-            Process p = new ProcessBuilder(
+            Process p = ProcessCleanup.track(new ProcessBuilder(
                     "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps)
                     .redirectErrorStream(true)
-                    .start();
+                    .start());
+            ProcessCleanup.markWindowsHostUsed();
             this.activeWinProcess = p;
 
             BufferedReader out = new BufferedReader(
@@ -311,13 +311,13 @@ public class ScreenCapturer {
                 // 超时或中断，按启动失败处理
             }
             if (readyPath == null || closed) {
-                p.destroyForcibly();
+                ProcessCleanup.terminateNow(p, 1000);
                 this.activeWinProcess = null;
                 return false;
             }
             Path wslPath = windowsPathToWslPath(readyPath);
             if (wslPath == null) {
-                p.destroyForcibly();
+                ProcessCleanup.terminateNow(p, 1000);
                 this.activeWinProcess = null;
                 return false;
             }
@@ -353,13 +353,15 @@ public class ScreenCapturer {
         if (psProcess != null) {
             try {
                 if (!psProcess.waitFor(400, TimeUnit.MILLISECONDS)) {
-                    psProcess.destroyForcibly();
+                    ProcessCleanup.terminateNow(psProcess, 1000);
+                } else {
+                    ProcessCleanup.untrack(psProcess);
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                psProcess.destroyForcibly();
+                ProcessCleanup.terminateNow(psProcess, 1000);
             } catch (Exception ignored) {
-                psProcess.destroyForcibly();
+                ProcessCleanup.terminateNow(psProcess, 1000);
             }
             psProcess = null;
         }

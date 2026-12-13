@@ -31,13 +31,9 @@ public class WhisperService {
 
     /** 立即终止所有运行中的本地转写/抽音轨子进程。 */
     public void abortActiveProcesses() {
-        for (Process p : activeProcesses) {
-            try {
-                if (p.isAlive()) {
-                    p.destroyForcibly();
-                }
-            } catch (Exception ignored) {
-            }
+        for (Process p : java.util.List.copyOf(activeProcesses)) {
+            activeProcesses.remove(p);
+            ProcessCleanup.terminateNow(p, 1500);
         }
     }
 
@@ -222,6 +218,20 @@ public class WhisperService {
             inputAudio = extractedWav;
         }
 
+        FfmpegService.WavLevel level = FfmpegService.inspectWavLevel(inputAudio);
+        if (level != null && level.isEffectivelySilent()) {
+            if (extractedWav != null) {
+                try {
+                    Files.deleteIfExists(extractedWav);
+                } catch (IOException ignored) {
+                }
+            }
+            throw new IOException(String.format(
+                    "检测到音频几乎完全静音（峰值 %.1f dB），未检测到有效人声，已跳过转写（避免产生重复幻觉文本）。\n"
+                    + "请检查 Windows 麦克风权限、机身静音开关（如 Fn+F4）或录入音量后重试。",
+                    level.maxDb()));
+        }
+
         Process p = null;
         try {
             List<String> cmd = new ArrayList<>();
@@ -240,7 +250,7 @@ public class WhisperService {
                     .redirectInput(AppConfig.nullInput())
                     .redirectErrorStream(true);
             try {
-                p = pb.start();
+                p = ProcessCleanup.track(pb.start());
             } catch (IOException e) {
                 throw new IOException("启动本地 whisper 失败：" + e.getMessage());
             }
@@ -256,7 +266,7 @@ public class WhisperService {
             int exit;
             try {
                 if (!p.waitFor(AppConfig.whisperTimeoutSeconds(), TimeUnit.SECONDS)) {
-                    p.destroyForcibly();
+                    ProcessCleanup.terminateNow(p, 1500);
                     outputReader.join(1000);
                     throw new IOException("本地转写超时。"
                             + outputDetails(console));
@@ -265,7 +275,7 @@ public class WhisperService {
                 outputReader.join(1000);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                p.destroyForcibly();
+                ProcessCleanup.terminateNow(p, 1500);
                 outputReader.interrupt();
                 throw new IOException("本地转写被中断。");
             }
@@ -289,6 +299,7 @@ public class WhisperService {
         } finally {
             if (p != null) {
                 activeProcesses.remove(p);
+                ProcessCleanup.untrack(p);
             }
             if (extractedWav != null) {
                 try {
@@ -323,10 +334,10 @@ public class WhisperService {
         Process p = null;
         try {
             try {
-                p = new ProcessBuilder(cmd)
+                p = ProcessCleanup.track(new ProcessBuilder(cmd)
                         .redirectInput(AppConfig.nullInput())
                         .redirectErrorStream(true)
-                        .start();
+                        .start());
             } catch (IOException e) {
                 throw new IOException("无法调用 FFmpeg 提取视频音轨：" + e.getMessage());
             }
@@ -341,7 +352,7 @@ public class WhisperService {
             int exit;
             try {
                 if (!p.waitFor(60, TimeUnit.SECONDS)) {
-                    p.destroyForcibly();
+                    ProcessCleanup.terminateNow(p, 1500);
                     reader.join(1000);
                     Files.deleteIfExists(tempWav);
                     throw new IOException("从视频提取音轨超时。");
@@ -350,7 +361,7 @@ public class WhisperService {
                 reader.join(1000);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                p.destroyForcibly();
+                ProcessCleanup.terminateNow(p, 1500);
                 try {
                     Files.deleteIfExists(tempWav);
                 } catch (IOException ignored) {
@@ -374,6 +385,7 @@ public class WhisperService {
         } finally {
             if (p != null) {
                 activeProcesses.remove(p);
+                ProcessCleanup.untrack(p);
             }
         }
     }

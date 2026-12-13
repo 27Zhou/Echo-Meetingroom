@@ -76,6 +76,7 @@ public class MeetingQueryView extends BorderPane {
     private Button retranscribeBtn;
     private Button exportBtn;
     private Button playVideoBtn;
+    private Button playAudioBtn;
     private Button deleteSummaryBtn;
     private Button deleteMeetingBtn;
     private Button openDirBtn;
@@ -141,6 +142,7 @@ public class MeetingQueryView extends BorderPane {
         retranscribeBtn = toolbarButton("🎙 重新转写", "btn-purple", this::doRetranscribe);
         exportBtn = toolbarButton("💾 导出纪要", "btn-green", this::doExport);
         playVideoBtn = toolbarButton("▶ 回看录像", "btn-blue", this::doPlayVideo);
+        playAudioBtn = toolbarButton("🎵 播放音频", "btn-blue", this::doPlayAudio);
         deleteSummaryBtn = toolbarButton("🗑 删除纪要", "btn-red", this::doDeleteSummary);
         deleteMeetingBtn = toolbarButton("🗑 删除会议", "btn-red", this::doDeleteMeeting);
         openDirBtn = toolbarButton("📂 打开目录", "btn-amber", this::doOpenDirectory);
@@ -158,7 +160,7 @@ public class MeetingQueryView extends BorderPane {
                 spacer, busy, statusLabel);
         row1.setAlignment(Pos.CENTER_LEFT);
 
-        HBox row2 = new HBox(8, retranscribeBtn, exportBtn, playVideoBtn,
+        HBox row2 = new HBox(6, retranscribeBtn, exportBtn, playVideoBtn, playAudioBtn,
                 deleteSummaryBtn, deleteMeetingBtn, openDirBtn);
         row2.setAlignment(Pos.CENTER_LEFT);
 
@@ -224,7 +226,7 @@ public class MeetingQueryView extends BorderPane {
 
         TableColumn<Meeting, String> mediaCol = new TableColumn<>("音视频");
         mediaCol.setCellValueFactory(c -> new SimpleStringProperty(mediaText(c.getValue())));
-        mediaCol.setPrefWidth(110);
+        mediaCol.setPrefWidth(128);
 
         TableColumn<Meeting, String> transcCol = new TableColumn<>("转写");
         transcCol.setCellValueFactory(c -> new SimpleStringProperty(
@@ -560,6 +562,7 @@ public class MeetingQueryView extends BorderPane {
         retranscribeBtn.setDisable(!enabled);
         exportBtn.setDisable(!enabled);
         playVideoBtn.setDisable(!enabled);
+        playAudioBtn.setDisable(!enabled);
         deleteSummaryBtn.setDisable(!enabled);
         deleteMeetingBtn.setDisable(!enabled);
         openDirBtn.setDisable(!enabled);
@@ -571,6 +574,7 @@ public class MeetingQueryView extends BorderPane {
             retranscribeBtn.setTooltip(new Tooltip("当前任务进行中，请稍候…"));
             exportBtn.setTooltip(new Tooltip("当前任务进行中，请稍候…"));
             playVideoBtn.setTooltip(new Tooltip("当前任务进行中，请稍候…"));
+            playAudioBtn.setTooltip(new Tooltip("当前任务进行中，请稍候…"));
             deleteSummaryBtn.setTooltip(new Tooltip("当前任务进行中，请稍候…"));
             deleteMeetingBtn.setTooltip(new Tooltip("当前任务进行中，请稍候…"));
             openDirBtn.setTooltip(new Tooltip("当前任务进行中，请稍候…"));
@@ -582,6 +586,7 @@ public class MeetingQueryView extends BorderPane {
             retranscribeBtn.setTooltip(new Tooltip("请先在左侧选择一条会议记录"));
             exportBtn.setTooltip(new Tooltip("请先在左侧选择一条会议记录"));
             playVideoBtn.setTooltip(new Tooltip("请先在左侧选择一条会议记录"));
+            playAudioBtn.setTooltip(new Tooltip("请先在左侧选择一条会议记录"));
             deleteSummaryBtn.setTooltip(new Tooltip("请先在左侧选择一条会议记录"));
             deleteMeetingBtn.setTooltip(new Tooltip("请先在左侧选择一条会议记录"));
             openDirBtn.setTooltip(new Tooltip("请先在左侧选择一条会议记录"));
@@ -590,6 +595,7 @@ public class MeetingQueryView extends BorderPane {
         }
         boolean hasMedia = existsRelative(m.getAudioPath()) || existsRelative(m.getVideoPath());
         boolean hasVideo = isRegularFileRelative(m.getVideoPath());
+        boolean hasAudio = isRegularFileRelative(m.getAudioPath());
         boolean hasTranscript = m.hasTranscript();
         boolean hasSummary = hasTranscript || m.getSummaryFilePath() != null
                 && !m.getSummaryFilePath().isBlank();
@@ -597,6 +603,7 @@ public class MeetingQueryView extends BorderPane {
         retranscribeBtn.setDisable(!hasMedia);
         exportBtn.setDisable(!hasTranscript);
         playVideoBtn.setDisable(!hasVideo);
+        playAudioBtn.setDisable(!hasAudio);
         deleteSummaryBtn.setDisable(!hasSummary);
         deleteMeetingBtn.setDisable(false);
         openDirBtn.setDisable(!hasMedia && !hasSummary);
@@ -608,8 +615,11 @@ public class MeetingQueryView extends BorderPane {
                 ? "将右侧纪要正文导出为 Markdown 文件到 data/summaries"
                 : "该会议尚未生成纪要文本，无法导出"));
         playVideoBtn.setTooltip(new Tooltip(hasVideo
-                ? "使用系统默认播放器回看本次会议录像"
+                ? "使用系统默认播放器回看本次会议录像（含内嵌音轨）"
                 : "该会议没有可回看的 MP4 文件"));
+        playAudioBtn.setTooltip(new Tooltip(hasAudio
+                ? "使用系统默认播放器打开独立保存的 WAV 音频文件"
+                : "该会议没有独立保存的 WAV 音频文件"));
         deleteSummaryBtn.setTooltip(new Tooltip(hasSummary
                 ? "删除该会议的纪要文件与数据库纪要内容，保留会议和音视频"
                 : "该会议尚无可删除的纪要"));
@@ -759,34 +769,46 @@ public class MeetingQueryView extends BorderPane {
         if (m == null) {
             return;
         }
-        Path video = toAbsolute(m.getVideoPath());
-        if (video == null) {
-            showAlert(Alert.AlertType.WARNING, "录像不存在",
-                    "找不到该会议关联的视频文件：\n" + nullTo(m.getVideoPath(), "(未记录路径)"));
+        openMediaFile(m.getVideoPath(), "录像", "找不到该会议关联的视频文件：\n");
+    }
+
+    private void doPlayAudio() {
+        Meeting m = selectedMeeting();
+        if (m == null) {
+            return;
+        }
+        openMediaFile(m.getAudioPath(), "音频", "找不到该会议关联的独立音频文件：\n");
+    }
+
+    private void openMediaFile(String storedPath, String mediaLabel, String missingPrefix) {
+        Path media = toAbsolute(storedPath);
+        if (media == null) {
+            showAlert(Alert.AlertType.WARNING, mediaLabel + "不存在",
+                    missingPrefix + nullTo(storedPath, "(未记录路径)"));
             return;
         }
 
         statusLabel.setText("正在启动默认播放器…");
         Thread playback = new Thread(() -> {
-            if (!Files.isRegularFile(video)) {
+            if (!Files.isRegularFile(media)) {
                 Platform.runLater(() -> {
-                    statusLabel.setText("录像文件不存在");
-                    showAlert(Alert.AlertType.WARNING, "录像不存在",
-                            "找不到该会议关联的视频文件：\n" + video.toAbsolutePath());
+                    statusLabel.setText(mediaLabel + "文件不存在");
+                    showAlert(Alert.AlertType.WARNING, mediaLabel + "不存在",
+                            missingPrefix + media.toAbsolutePath());
                 });
                 return;
             }
             try {
-                MediaPlayerLauncher.open(video);
-                Platform.runLater(() -> statusLabel.setText("已启动默认播放器"));
+                MediaPlayerLauncher.open(media);
+                Platform.runLater(() -> statusLabel.setText("已使用默认播放器打开" + mediaLabel));
             } catch (IOException | SecurityException ex) {
                 Platform.runLater(() -> {
-                    statusLabel.setText("无法回看录像");
-                    showAlert(Alert.AlertType.ERROR, "无法回看",
-                            video.toAbsolutePath() + "\n\n原因：" + msg(ex));
+                    statusLabel.setText("无法打开" + mediaLabel);
+                    showAlert(Alert.AlertType.ERROR, "无法打开" + mediaLabel,
+                            media.toAbsolutePath() + "\n\n原因：" + msg(ex));
                 });
             }
-        }, "meeting-video-playback");
+        }, "meeting-media-playback");
         playback.setDaemon(true);
         playback.start();
     }
@@ -1222,7 +1244,7 @@ public class MeetingQueryView extends BorderPane {
         boolean v = m.getVideoPath() != null && !m.getVideoPath().isBlank();
         boolean a = m.getAudioPath() != null && !m.getAudioPath().isBlank();
         if (v && a) {
-            return "视频 + 音频";
+            return "视频(含音轨)+音频";
         }
         if (v) {
             return "仅视频";

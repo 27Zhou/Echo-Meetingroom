@@ -48,8 +48,24 @@ public class FfmpegService {
     /** 优雅退出等待时间（秒）。超时后强制销毁。 */
     private static final int GRACEFUL_STOP_TIMEOUT_SEC = 10;
 
-    /** 启动探测超时（毫秒）。超时仍无输出即判失败。 */
-    private static final long STARTUP_TIMEOUT_MS = 4000;
+    /** 启动探测超时（毫秒）。兼顾摄像头/麦克风/DirectShow 联合初始化延迟。 */
+    private static final long STARTUP_TIMEOUT_MS = 7000;
+
+    /** 对原始麦克风做高通去嗡鸣 + 16 dB 清晰增益 + 软限幅防削波，避免外放听不清。 */
+    private static final String AUDIO_ENHANCE_FILTER =
+            "highpass=f=80,volume=16dB,alimiter=limit=0.95";
+
+    /** 本服务当前正在运行的 FFmpeg 子进程（含启动探测中的进程），用于退出时强杀。 */
+    private final java.util.Set<Process> activeProcesses =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    /** 立即终止本服务发起的所有 FFmpeg 子进程（含启动探测阶段）并等待句柄释放。 */
+    public void abortAll() {
+        for (Process p : List.copyOf(activeProcesses)) {
+            activeProcesses.remove(p);
+            ProcessCleanup.terminateNow(p, 1500);
+        }
+    }
 
     /** 采集模式。 */
     public enum CaptureMode {
@@ -167,14 +183,14 @@ public class FfmpegService {
     public boolean isFfmpegAvailable() {
         Process p = null;
         try {
-            p = new ProcessBuilder(AppConfig.ffmpegPath(), "-version")
+            p = ProcessCleanup.track(new ProcessBuilder(AppConfig.ffmpegPath(), "-version")
                     .redirectInput(AppConfig.nullInput())
                     .redirectOutput(ProcessBuilder.Redirect.DISCARD)
                     .redirectError(ProcessBuilder.Redirect.DISCARD)
-                    .start();
+                    .start());
             boolean finished = p.waitFor(5, TimeUnit.SECONDS);
             if (!finished) {
-                p.destroyForcibly();
+                ProcessCleanup.terminateNow(p, 1000);
                 return false;
             }
             return p.exitValue() == 0;
@@ -182,10 +198,10 @@ public class FfmpegService {
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
             }
-            if (p != null && p.isAlive()) {
-                p.destroyForcibly();
-            }
+            ProcessCleanup.terminateNow(p, 1000);
             return false;
+        } finally {
+            ProcessCleanup.untrack(p);
         }
     }
 
@@ -289,7 +305,7 @@ public class FfmpegService {
 
         // 依赖设备名的模式，若设备名疑似不匹配，先尝试自动探测真实设备名
         if (needsDeviceAutoDetect(enableCamera, enableMic)) {
-            autoDetectDeviceNames(logSink);
+            autoDetectDeviceNames(logSink, enableCamera, enableMic, false);
         }
 
         // 候选模式按用户开关收敛
@@ -402,8 +418,10 @@ public class FfmpegService {
                     lastError = e;
                     log(logSink, "[降级] " + mode + " / " + audioFormat + " 失败："
                             + firstLine(e.getMessage()));
-                    // 若失败原因是设备名不匹配，再自动探测一次后重试该模式
-                    if (isDeviceNameMismatch(e) && autoDetectDeviceNames(logSink)) {
+                    // 若失败原因是设备名不匹配，先强制重新探测友好设备名重试；
+                    // 若仍失败（如中文编码差异），再用 DirectShow Alternative name 重试一次
+                    if (isDeviceNameMismatch(e) && autoDetectDeviceNames(logSink,
+                            capturesCamera(mode), capturesMicrophone(mode), true)) {
                         try {
                             RecordingSession retried = tryStart(mode, meetingTitle,
                                     buildOutputPath(AppConfig.videoDir(), meetingTitle, ".mp4"),
@@ -412,6 +430,18 @@ public class FfmpegService {
                             return new RecordingAttemptResult(retried, null);
                         } catch (IOException retryError) {
                             lastError = retryError;
+                            if (isDeviceNameMismatch(retryError) && switchToAlternativeNames(
+                                    capturesCamera(mode), capturesMicrophone(mode), logSink)) {
+                                try {
+                                    RecordingSession altRetried = tryStart(mode, meetingTitle,
+                                            buildOutputPath(AppConfig.videoDir(), meetingTitle, ".mp4"),
+                                            buildOutputPath(AppConfig.audioDir(), meetingTitle, ".wav"),
+                                            audioFormat, includeScreenShare, logSink);
+                                    return new RecordingAttemptResult(altRetried, null);
+                                } catch (IOException altError) {
+                                    lastError = altError;
+                                }
+                            }
                         }
                     }
                 }
@@ -422,9 +452,11 @@ public class FfmpegService {
 
     /* ---------- 设备名自动探测 ---------- */
 
-    /** 自动探测到的设备名缓存，避免每次录制都重跑 listDevices。 */
+    /** 自动探测到的设备名与 DirectShow Alternative name 缓存。 */
     private static volatile String detectedCamera;
+    private static volatile String detectedCameraAlt;
     private static volatile String detectedMic;
+    private static volatile String detectedMicAlt;
 
     /** 是否需要尝试自动探测设备名（仅在未显式配置环境变量时）。 */
     private boolean needsDeviceAutoDetect(boolean enableCamera, boolean enableMic) {
@@ -432,31 +464,38 @@ public class FfmpegService {
             return false;   // 只有 Windows dshow 有中文设备名匹配问题
         }
         boolean camNeeded = enableCamera && System.getenv("ECHO_CAMERA_DEVICE") == null;
-        boolean micNeeded = enableMic && System.getenv("ECHO_MIC_DEVICE") == null;
+        boolean micNeeded = enableMic && System.getenv("ECHO_MIC_DEVICE") == null
+                && AppConfig.hasMicConfigured();
         return camNeeded || micNeeded;
     }
 
     /**
-     * 从 {@link #listDevices()} 输出里解析第一个 {@code (video)} / {@code (audio)} 设备名，
-     * 并写入 {@link AppConfig} 的运行时覆盖值。
+     * 从 {@link #listDevices()} 输出里解析最优 {@code (video)} / {@code (audio)} 设备名，
+     * 并在必要时更新运行时覆盖值（显式设为空串的无麦克风配置除外）。
      *
      * @return true 表示至少成功探测到一项并应用
      */
-    private boolean autoDetectDeviceNames(Consumer<String> logSink) {
+    private boolean autoDetectDeviceNames(Consumer<String> logSink,
+                                          boolean wantCam, boolean wantMic,
+                                          boolean forceOverride) {
         String output = listDevices();
-        String cam = parseFirstDevice(output, "video");
-        String mic = parseFirstDevice(output, "audio");
+        DeviceEntry cam = wantCam ? parseBestDevice(output, "video") : null;
+        DeviceEntry mic = (wantMic && AppConfig.hasMicConfigured())
+                ? parseBestDevice(output, "audio") : null;
 
         boolean applied = false;
-        if (cam != null && System.getenv("ECHO_CAMERA_DEVICE") == null) {
-            detectedCamera = cam;
+        if (cam != null && (forceOverride || System.getenv("ECHO_CAMERA_DEVICE") == null)) {
+            detectedCamera = cam.friendlyName;
+            detectedCameraAlt = cam.alternativeName;
             applied = true;
-            log(logSink, "[设备探测] 摄像头 = " + cam);
+            log(logSink, "[设备探测] 摄像头 = " + cam.friendlyName);
         }
-        if (mic != null && System.getenv("ECHO_MIC_DEVICE") == null) {
-            detectedMic = mic;
+        if (mic != null && AppConfig.hasMicConfigured()
+                && (forceOverride || System.getenv("ECHO_MIC_DEVICE") == null)) {
+            detectedMic = mic.friendlyName;
+            detectedMicAlt = mic.alternativeName;
             applied = true;
-            log(logSink, "[设备探测] 麦克风 = " + mic);
+            log(logSink, "[设备探测] 麦克风 = " + mic.friendlyName);
         }
         if (!applied) {
             log(logSink, "[设备探测] 未能从 listDevices 中解析到设备名");
@@ -464,38 +503,88 @@ public class FfmpegService {
         return applied;
     }
 
+    private boolean switchToAlternativeNames(boolean wantCam, boolean wantMic,
+                                             Consumer<String> logSink) {
+        boolean switched = false;
+        if (wantCam && detectedCameraAlt != null && !detectedCameraAlt.isBlank()
+                && !detectedCameraAlt.equals(detectedCamera)) {
+            detectedCamera = detectedCameraAlt;
+            switched = true;
+            log(logSink, "[设备探测] 尝试摄像头备用标识 " + detectedCameraAlt);
+        }
+        if (wantMic && AppConfig.hasMicConfigured()
+                && detectedMicAlt != null && !detectedMicAlt.isBlank()
+                && !detectedMicAlt.equals(detectedMic)) {
+            detectedMic = detectedMicAlt;
+            switched = true;
+            log(logSink, "[设备探测] 尝试麦克风备用标识 " + detectedMicAlt);
+        }
+        return switched;
+    }
+
+    private record DeviceEntry(String friendlyName, String alternativeName) {
+    }
+
     /**
-     * 从 ffmpeg -list_devices 输出中提取第一个指定类型设备名。
+     * 从 ffmpeg -list_devices 输出中提取最优设备名及紧随其后的 Alternative name。
      * <p>
-     * 兼容两类输出格式：
-     * <pre>
-     *   "Integrated Camera" (video)
-     *   [dshow @ 0000] "麦克风阵列 (Realtek(R) Audio)" (audio)
-     * </pre>
-     * 注意中文设备名：ffmpeg 在 Windows 下输出可能是 GBK，因此读取时已按 UTF-8 解码，
-     * 若出现乱码则本次解析失败但不影响后续流程（会回落到配置默认值）。
+     * 音频设备优先物理麦克风（Realtek / USB / 阵列麦），排在 Steam Streaming 等虚拟设备之前。
      */
-    private String parseFirstDevice(String output, String kind) {
+    private DeviceEntry parseBestDevice(String output, String kind) {
         if (output == null || output.isBlank()) {
             return null;
         }
-        java.util.regex.Matcher m = java.util.regex.Pattern
-                .compile("\"([^\"]+)\"\\s*\\(" + kind + "\\)")
-                .matcher(output);
-        String firstUsable = null;
-        while (m.find()) {
+        java.util.regex.Pattern devPat = java.util.regex.Pattern
+                .compile("\"([^\"]+)\"\\s*\\(" + kind + "\\)");
+        java.util.regex.Pattern altPat = java.util.regex.Pattern
+                .compile("Alternative name\\s+\"([^\"]+)\"");
+        String[] lines = output.split("\\R");
+        DeviceEntry firstUsable = null;
+        DeviceEntry fallbackMic = null;
+
+        for (int i = 0; i < lines.length; i++) {
+            java.util.regex.Matcher m = devPat.matcher(lines[i]);
+            if (!m.find()) {
+                continue;
+            }
             String name = m.group(1).trim();
             if (name.isEmpty()) {
                 continue;
             }
-            if (firstUsable == null) {
-                firstUsable = name;
+            String alt = null;
+            if (i + 1 < lines.length) {
+                java.util.regex.Matcher am = altPat.matcher(lines[i + 1]);
+                if (am.find()) {
+                    alt = am.group(1).trim();
+                }
             }
-            if ("audio".equals(kind) && isLikelyMicrophone(name)) {
-                return name;
+            DeviceEntry entry = new DeviceEntry(name, alt);
+            if (firstUsable == null) {
+                firstUsable = entry;
+            }
+            if ("audio".equals(kind)) {
+                if (isPhysicalMicrophone(name)) {
+                    return entry;
+                }
+                if (fallbackMic == null && isLikelyMicrophone(name)) {
+                    fallbackMic = entry;
+                }
+            } else {
+                return entry;
             }
         }
-        return firstUsable;
+        return fallbackMic != null ? fallbackMic : firstUsable;
+    }
+
+    private boolean isPhysicalMicrophone(String name) {
+        if (!isLikelyMicrophone(name)) {
+            return false;
+        }
+        String lower = name.toLowerCase(java.util.Locale.ROOT);
+        return !lower.contains("steam streaming")
+                && !lower.contains("virtual")
+                && !lower.contains("lzvirtual")
+                && !lower.contains("cable");
     }
 
     private boolean isLikelyMicrophone(String name) {
@@ -517,6 +606,8 @@ public class FfmpegService {
         }
         String l = msg.toLowerCase();
         return l.contains("could not find audio only device")
+                || l.contains("could not find video only device")
+                || l.contains("could not find video device")
                 || l.contains("cannot open video device")
                 || l.contains("error opening input")
                 || l.contains("no such device");
@@ -524,14 +615,15 @@ public class FfmpegService {
 
     /** 供界面显示当前实际使用的设备名（含自动探测结果）。 */
     public static String effectiveCameraDevice() {
-        return detectedCamera != null && System.getenv("ECHO_CAMERA_DEVICE") == null
-                ? detectedCamera : AppConfig.cameraDevice();
+        return detectedCamera != null ? detectedCamera : AppConfig.cameraDevice();
     }
 
-    /** 供界面显示当前实际使用的麦克风设备名（含自动探测结果）。 */
+    /** 供界面显示当前实际使用的麦克风设备名（含自动探测结果；显式置空时尊重无麦克风设置）。 */
     public static String effectiveMicDevice() {
-        return detectedMic != null && System.getenv("ECHO_MIC_DEVICE") == null
-                ? detectedMic : AppConfig.micDevice();
+        if (!AppConfig.hasMicConfigured()) {
+            return "";
+        }
+        return detectedMic != null ? detectedMic : AppConfig.micDevice();
     }
 
     /**
@@ -560,7 +652,8 @@ public class FfmpegService {
 
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.redirectErrorStream(true);
-        Process process = pb.start();
+        Process process = ProcessCleanup.track(pb.start());
+        activeProcesses.add(process);
 
         // 记录错误关键字，供主循环快速判定
         java.util.concurrent.atomic.AtomicBoolean fatalError =
@@ -593,15 +686,16 @@ public class FfmpegService {
         while (System.currentTimeMillis() < deadline) {
             // 1) 快速失败：设备打不开
             if (fatalError.get()) {
-                if (process.isAlive()) {
-                    process.destroyForcibly();
-                }
+                activeProcesses.remove(process);
+                ProcessCleanup.terminateNow(process, 1500);
                 cleanupFiles(videoFile, audioFile);
                 throw new IOException("设备不可用：" + fatalLine.get());
             }
             // 2) 进程已退出 → 失败
             if (!process.isAlive()) {
                 int code = process.exitValue();
+                activeProcesses.remove(process);
+                ProcessCleanup.untrack(process);
                 cleanupFiles(videoFile, audioFile);
                 throw new IOException("FFmpeg 启动后退出（exit=" + code
                         + "），设备打不开或参数不被支持。");
@@ -622,15 +716,15 @@ public class FfmpegService {
                 Thread.sleep(120);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                process.destroyForcibly();
+                activeProcesses.remove(process);
+                ProcessCleanup.terminateNow(process, 1500);
                 throw new IOException("启动被中断", e);
             }
         }
 
-        // 4) 超时仍无输出 → 清理并失败
-        if (process.isAlive()) {
-            process.destroyForcibly();
-        }
+        // 4) 超时仍无输出 → 清理并等待句柄释放后再抛失败，避免紧接着重试时设备仍被占用
+        activeProcesses.remove(process);
+        ProcessCleanup.terminateNow(process, 1500);
         cleanupFiles(videoFile, audioFile);
         throw new IOException("FFmpeg 启动 " + (STARTUP_TIMEOUT_MS / 1000)
                 + " 秒内未产生任何数据，设备可能被占用或无响应。");
@@ -718,6 +812,8 @@ public class FfmpegService {
         if (combinedWindowsAv) {
             cmd.add("-f");
             cmd.add("dshow");
+            cmd.add("-rtbufsize");
+            cmd.add("64M");
             cmd.add("-audio_buffer_size");
             cmd.add("50");
             cmd.add("-i");
@@ -743,6 +839,8 @@ public class FfmpegService {
                     cmd.add("-f");
                     cmd.add(AppConfig.videoInputFormat());
                     if (AppConfig.isWindowsFfmpeg()) {
+                        cmd.add("-rtbufsize");
+                        cmd.add("64M");
                         cmd.add("-i");
                         cmd.add("video=" + cam);
                     } else if (AppConfig.isMac()) {
@@ -815,16 +913,20 @@ public class FfmpegService {
             cmd.add("-pix_fmt");
             cmd.add("yuv420p");       // 兼容 Windows 播放器
 
-            // 音频：把麦克风流也混进 MP4，否则播放器打开是「哑片」
+            // 音频：将增强后的麦克风流同步混入 MP4，避免录像成“哑片”
             if (withAudio) {
                 cmd.add("-map");
                 cmd.add(audioInputIndex + ":a");
+                cmd.add("-af");
+                cmd.add(AUDIO_ENHANCE_FILTER);
                 cmd.add("-c:a");
                 cmd.add("aac");
                 cmd.add("-b:a");
                 cmd.add("128k");
             }
 
+            cmd.add("-movflags");
+            cmd.add("+faststart");
             cmd.add("-flush_packets");
             cmd.add("1");
             cmd.add("-f");
@@ -832,10 +934,12 @@ public class FfmpegService {
             cmd.add(AppConfig.toFfmpegPath(videoFile));
         }
 
-        // ---------- 输出 2：16 kHz 单声道 WAV（Whisper 要求的格式） ----------
+        // ---------- 输出 2：独立 16 kHz 单声道 WAV（保留独立音频文件并用于 Whisper 转写） ----------
         if (withAudio) {
             cmd.add("-map");
             cmd.add(audioInputIndex + ":a");
+            cmd.add("-af");
+            cmd.add(AUDIO_ENHANCE_FILTER);
             cmd.add("-c:a");
             cmd.add("pcm_s16le");
             cmd.add("-ar");
@@ -864,6 +968,8 @@ public class FfmpegService {
         cmd.add("-f");
         cmd.add(audioFormat);
         if (AppConfig.isWindowsFfmpeg()) {
+            cmd.add("-rtbufsize");
+            cmd.add("16M");
             cmd.add("-audio_buffer_size");
             cmd.add("50");
         }
@@ -920,6 +1026,8 @@ public class FfmpegService {
 
         Process process = session.process;
         if (!process.isAlive()) {
+            activeProcesses.remove(process);
+            ProcessCleanup.untrack(process);
             return "录制进程已结束。\n" + session.summary();
         }
 
@@ -936,19 +1044,19 @@ public class FfmpegService {
             }
         }
 
-        // 2) 等待退出（优先优雅，超时才强制）
+        // 2) 等待退出（优先优雅，超时才强杀并等待句柄释放）
         int waitSec = Math.max(1, gracefulTimeoutSeconds);
         try {
             if (!process.waitFor(waitSec, TimeUnit.SECONDS)) {
                 System.err.println("[FfmpegService] 优雅停止超时，强制结束进程");
-                process.destroy();
-                if (!process.waitFor(2, TimeUnit.SECONDS)) {
-                    process.destroyForcibly();
-                }
+                ProcessCleanup.terminate(process, 2000, 2000);
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            process.destroyForcibly();
+            ProcessCleanup.terminateNow(process, 1500);
+        } finally {
+            activeProcesses.remove(process);
+            ProcessCleanup.untrack(process);
         }
 
         // 3) 进程退出后才关闭输入流
@@ -967,8 +1075,9 @@ public class FfmpegService {
      * 结束会议时的强制清理（不保证文件完整，仅兜底）。
      */
     public void abort(RecordingSession session) {
-        if (session != null && session.process.isAlive()) {
-            session.process.destroyForcibly();
+        if (session != null) {
+            activeProcesses.remove(session.process);
+            ProcessCleanup.terminateNow(session.process, 2000);
         }
     }
 
@@ -1007,7 +1116,8 @@ public class FfmpegService {
     /** 运行短时探测命令并在严格超时内收集输出，避免子进程挂起导致线程永久阻塞。 */
     private String readCommandOutput(List<String> cmd, int timeoutSeconds, String threadName)
             throws IOException {
-        Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+        Process p = ProcessCleanup.track(new ProcessBuilder(cmd).redirectErrorStream(true).start());
+        activeProcesses.add(p);
         StringBuilder out = new StringBuilder();
         Thread reader = new Thread(() -> {
             try (BufferedReader r = new BufferedReader(
@@ -1026,12 +1136,15 @@ public class FfmpegService {
 
         try {
             if (!p.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
-                p.destroyForcibly();
+                ProcessCleanup.terminateNow(p, 1500);
             }
             reader.join(500);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            p.destroyForcibly();
+            ProcessCleanup.terminateNow(p, 1500);
+        } finally {
+            activeProcesses.remove(p);
+            ProcessCleanup.untrack(p);
         }
         synchronized (out) {
             return out.toString();
@@ -1059,6 +1172,120 @@ public class FfmpegService {
             cleaned = cleaned.substring(0, 40);
         }
         return cleaned.isBlank() ? "meeting" : cleaned;
+    }
+
+    /** WAV 电平检测结果，用于识别硬件静音/全零录音并反馈实际增益电平。 */
+    public record WavLevel(double maxDb, double rmsDb, int maxAbsSample, long sampleCount) {
+        public boolean isEffectivelySilent() {
+            return sampleCount > 0 && maxAbsSample <= 16;
+        }
+    }
+
+    /** 读取 16-bit PCM WAV 峰值与均方根电平；非 PCM WAV 返回 null。 */
+    public static WavLevel inspectWavLevel(Path wavFile) {
+        if (wavFile == null || !Files.isRegularFile(wavFile)) {
+            return null;
+        }
+        try (var in = new java.io.BufferedInputStream(Files.newInputStream(wavFile))) {
+            byte[] riff = in.readNBytes(12);
+            if (riff.length < 12
+                    || riff[0] != 'R' || riff[1] != 'I' || riff[2] != 'F' || riff[3] != 'F'
+                    || riff[8] != 'W' || riff[9] != 'A' || riff[10] != 'V' || riff[11] != 'E') {
+                return null;
+            }
+            int audioFormat = -1;
+            int bitsPerSample = -1;
+            int maxAbs = 0;
+            double sumSq = 0.0;
+            long samples = 0L;
+            byte[] buf = new byte[8192];
+            byte[] hdr = new byte[8];
+            while (in.readNBytes(hdr, 0, 8) == 8) {
+                String id = new String(hdr, 0, 4, StandardCharsets.US_ASCII);
+                long chunkSize = Integer.toUnsignedLong(
+                        (hdr[4] & 0xFF) | ((hdr[5] & 0xFF) << 8)
+                                | ((hdr[6] & 0xFF) << 16) | ((hdr[7] & 0xFF) << 24));
+                if ("fmt ".equals(id) && chunkSize >= 16) {
+                    int readLen = (int) Math.min(chunkSize, buf.length);
+                    if (in.readNBytes(buf, 0, readLen) < 16) {
+                        return null;
+                    }
+                    audioFormat = (buf[0] & 0xFF) | ((buf[1] & 0xFF) << 8);
+                    bitsPerSample = (buf[14] & 0xFF) | ((buf[15] & 0xFF) << 8);
+                    skipFully(in, chunkSize - readLen);
+                } else if ("data".equals(id)) {
+                    if (audioFormat != 1 || bitsPerSample != 16) {
+                        return null;
+                    }
+                    long remaining = chunkSize;
+                    int carry = -1;
+                    while (remaining > 0) {
+                        int n = in.read(buf, 0, (int) Math.min(buf.length, remaining));
+                        if (n <= 0) {
+                            break;
+                        }
+                        remaining -= n;
+                        int idx = 0;
+                        if (carry >= 0) {
+                            int sample = (short) ((carry & 0xFF) | ((buf[0] & 0xFF) << 8));
+                            int abs = sample == Short.MIN_VALUE ? 32768 : Math.abs(sample);
+                            if (abs > maxAbs) {
+                                maxAbs = abs;
+                            }
+                            double norm = sample / 32768.0;
+                            sumSq += norm * norm;
+                            samples++;
+                            idx = 1;
+                            carry = -1;
+                        }
+                        for (; idx + 1 < n; idx += 2) {
+                            int sample = (short) ((buf[idx] & 0xFF) | ((buf[idx + 1] & 0xFF) << 8));
+                            int abs = sample == Short.MIN_VALUE ? 32768 : Math.abs(sample);
+                            if (abs > maxAbs) {
+                                maxAbs = abs;
+                            }
+                            double norm = sample / 32768.0;
+                            sumSq += norm * norm;
+                            samples++;
+                        }
+                        if (idx < n) {
+                            carry = buf[idx] & 0xFF;
+                        }
+                    }
+                    break;
+                } else {
+                    skipFully(in, chunkSize);
+                }
+                if ((chunkSize & 1L) != 0L) {
+                    in.read();
+                }
+            }
+            if (samples == 0) {
+                return null;
+            }
+            double peakNorm = maxAbs / 32768.0;
+            double rmsNorm = Math.sqrt(sumSq / samples);
+            double maxDb = maxAbs == 0 ? -91.0 : Math.max(-91.0, 20.0 * Math.log10(peakNorm));
+            double rmsDb = rmsNorm <= 0.0 ? -91.0 : Math.max(-91.0, 20.0 * Math.log10(rmsNorm));
+            return new WavLevel(maxDb, rmsDb, maxAbs, samples);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private static void skipFully(java.io.InputStream in, long bytes) throws IOException {
+        long left = bytes;
+        while (left > 0) {
+            long skipped = in.skip(left);
+            if (skipped <= 0) {
+                if (in.read() < 0) {
+                    return;
+                }
+                left--;
+            } else {
+                left -= skipped;
+            }
+        }
     }
 
     private void log(Consumer<String> sink, String line) {

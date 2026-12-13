@@ -202,6 +202,7 @@ public class MeetingRoomView extends BorderPane {
     private volatile FfmpegService.RecordingSession session;
     private volatile boolean startingRecording = false;
     private volatile boolean savingRecording = false;
+    private volatile boolean lastRecordingSilent = false;
     private Timeline recordClockTimeline;
     private int recordedSeconds = 0;
     private final Label recordBadge = new Label();
@@ -273,11 +274,12 @@ public class MeetingRoomView extends BorderPane {
         Thread t = new Thread(() -> {
             String paths = stopRecordingInternal();
             Path video = lastVideoPath;
+            Path audio = lastAudioPath;
             Platform.runLater(() -> {
                 stopScreenShare();
                 if (!disposing) {
                     showRecordingSaved("屏幕共享中断", message + "\n\n为保护隐私，屏幕录制已自动停止。",
-                            paths, video);
+                            paths, video, audio);
                 }
             });
         }, "ffmpeg-stop-screen-share-failure");
@@ -857,6 +859,9 @@ public class MeetingRoomView extends BorderPane {
         } else if (hasTranscript) {
             hintText = "✅ 会议纪要已生成并自动保存，可在右侧「纪要」页或「会议概要查询」查看";
             hintColor = "#4ade80";
+        } else if (hasAudio && lastRecordingSilent) {
+            hintText = "⚠ 录制音频几乎静音，未生成纪要 · 请检查麦克风开关（如 Fn+F4）";
+            hintColor = "#fbbf24";
         } else if (hasAudio && serviceReady) {
             hintText = "✅ 音视频已保存 · 会议纪要将在录制结束后自动生成";
             hintColor = "#c4b5fd";
@@ -928,7 +933,7 @@ public class MeetingRoomView extends BorderPane {
                     return;
                 }
                 showRecordingSaved("会议时间到", "本次会议已到达设定时长，会议自动结束",
-                        recordInfo, lastVideoPath);
+                        recordInfo, lastVideoPath, lastAudioPath);
                 if (!disposing) {
                     exitRoom();
                 }
@@ -1379,7 +1384,7 @@ public class MeetingRoomView extends BorderPane {
                 // 这里只弹窗提示，避免重复设置造成竞态。
                 Platform.runLater(() -> {
                     if (!disposing) {
-                        showRecordingSaved("录制已停止", "文件已保存", paths, lastVideoPath);
+                        showRecordingSaved("录制已停止", "文件已保存", paths, lastVideoPath, lastAudioPath);
                     }
                 });
             }, "ffmpeg-stop");
@@ -1390,7 +1395,8 @@ public class MeetingRoomView extends BorderPane {
         }
     }
 
-    private void showRecordingSaved(String title, String header, String paths, Path videoPath) {
+    private void showRecordingSaved(String title, String header, String paths,
+                                    Path videoPath, Path audioPath) {
         if (disposing) {
             return;
         }
@@ -1400,41 +1406,58 @@ public class MeetingRoomView extends BorderPane {
         alert.setContentText(paths == null || paths.isBlank()
                 ? "未生成有效录制文件。" : "录制文件：\n" + paths);
 
-        ButtonType replay = new ButtonType("立即回看", ButtonBar.ButtonData.OK_DONE);
-        if (videoPath != null && Files.isRegularFile(videoPath)) {
-            alert.getButtonTypes().setAll(replay, ButtonType.CLOSE);
+        ButtonType replayVideo = new ButtonType("立即回看录像", ButtonBar.ButtonData.OK_DONE);
+        ButtonType replayAudio = new ButtonType("播放独立音频", ButtonBar.ButtonData.OTHER);
+        java.util.List<ButtonType> buttons = new java.util.ArrayList<>();
+        boolean hasVid = videoPath != null && Files.isRegularFile(videoPath);
+        boolean hasAud = audioPath != null && Files.isRegularFile(audioPath);
+        if (hasVid) {
+            buttons.add(replayVideo);
         }
-        if (alert.showAndWait().filter(replay::equals).isPresent() && !disposing) {
-            openVideo(videoPath);
+        if (hasAud) {
+            buttons.add(replayAudio);
+        }
+        if (!buttons.isEmpty()) {
+            buttons.add(ButtonType.CLOSE);
+            alert.getButtonTypes().setAll(buttons);
+        }
+        java.util.Optional<ButtonType> chosen = alert.showAndWait();
+        if (disposing || chosen.isEmpty()) {
+            return;
+        }
+        if (replayVideo.equals(chosen.get())) {
+            openMedia(videoPath, "视频");
+        } else if (replayAudio.equals(chosen.get())) {
+            openMedia(audioPath, "音频");
         }
     }
 
-    private void openVideo(Path videoPath) {
-        if (videoPath == null) {
-            showError("无法回看", "找不到已保存的视频文件。");
+    private void openMedia(Path mediaPath, String label) {
+        if (mediaPath == null) {
+            showError("无法打开", "找不到已保存的" + label + "文件。");
             return;
         }
         Thread playback = new Thread(() -> {
-            if (!Files.isRegularFile(videoPath)) {
+            if (!Files.isRegularFile(mediaPath)) {
                 Platform.runLater(() -> {
                     if (!disposing) {
-                        showError("无法回看", "找不到已保存的视频文件：\n"
-                                + videoPath.toAbsolutePath());
+                        showError("无法打开", "找不到已保存的" + label + "文件：\n"
+                                + mediaPath.toAbsolutePath());
                     }
                 });
                 return;
             }
             try {
-                MediaPlayerLauncher.open(videoPath);
+                MediaPlayerLauncher.open(mediaPath);
             } catch (IOException | SecurityException e) {
                 Platform.runLater(() -> {
                     if (!disposing) {
-                        showError("无法回看", "打开默认播放器失败：\n"
-                                + videoPath.toAbsolutePath() + "\n\n原因：" + e.getMessage());
+                        showError("无法打开", "启动默认播放器失败：\n"
+                                + mediaPath.toAbsolutePath() + "\n\n原因：" + e.getMessage());
                     }
                 });
             }
-        }, "meeting-video-playback");
+        }, "meeting-media-playback");
         playback.setDaemon(true);
         playback.start();
     }
@@ -1462,6 +1485,7 @@ public class MeetingRoomView extends BorderPane {
         this.lastVideoPath = null;
         this.lastAudioPath = null;
         this.lastTranscript = null;
+        this.lastRecordingSilent = false;
         this.summarySaveFuture = null;
         this.meetingCreateFuture = new java.util.concurrent.CompletableFuture<>();
         if (transcriptArea != null) {
@@ -1501,6 +1525,13 @@ public class MeetingRoomView extends BorderPane {
         Thread t = new Thread(() -> {
             try {
                 stopCameraPreviewProcess();
+                if (disposing) {
+                    Platform.runLater(() -> {
+                        startingRecording = false;
+                        refreshControlBarVisuals();
+                    });
+                    return;
+                }
                 FfmpegService.RecordingSession s =
                         ffmpegService.startRecording(meetingTitle, useCam, useMic, useScreen, line -> {
                             // FFmpeg 输出节流展示，避免刷屏
@@ -1511,6 +1542,10 @@ public class MeetingRoomView extends BorderPane {
                                 Platform.runLater(() -> appendChat("FFmpeg", line));
                             }
                         });
+                if (disposing) {
+                    ffmpegService.abort(s);
+                    return;
+                }
                 Platform.runLater(() -> onRecordingStarted(s));
             } catch (Exception ex) {
                 Platform.runLater(() -> {
@@ -1530,6 +1565,13 @@ public class MeetingRoomView extends BorderPane {
     }
 
     private void onRecordingStarted(FfmpegService.RecordingSession s) {
+        if (disposing) {
+            this.startingRecording = false;
+            Thread abortThread = new Thread(() -> ffmpegService.abort(s), "ffmpeg-abort-late-start");
+            abortThread.setDaemon(true);
+            abortThread.start();
+            return;
+        }
         this.startingRecording = false;
         this.session = s;
         this.recordedSeconds = 0;
@@ -1557,6 +1599,11 @@ public class MeetingRoomView extends BorderPane {
             };
         }
         appendChat("系统", "录制中（" + modeText + "）");
+        if (micOn && s.getMode() != FfmpegService.CaptureMode.CAMERA_AND_MIC
+                && s.getMode() != FfmpegService.CaptureMode.CAMERA_AND_MIC_SEPARATE
+                && s.getMode() != FfmpegService.CaptureMode.MIC_ONLY) {
+            appendChat("系统", "⚠ 麦克风未能采集（已自动降级为无音轨录制），结束录制后无法生成转写纪要。");
+        }
 
         startRecordClock();
 
@@ -1665,6 +1712,11 @@ public class MeetingRoomView extends BorderPane {
         final int mId = awaitMeetingId();
         this.meetingId = mId;
 
+        final FfmpegService.WavLevel audioLevel = (audioPath != null && Files.exists(audioPath))
+                ? FfmpegService.inspectWavLevel(audioPath) : null;
+        final boolean silentAudio = audioLevel != null && audioLevel.isEffectivelySilent();
+        this.lastRecordingSilent = silentAudio;
+
         // 停录彻底完成后，一次性在 FX 线程恢复全部界面状态。
         // 单次 runLater 保证「徽章 + 按钮 + 开关」原子更新，
         // 不会与调用方的 setRecordingControlsBusy 产生中间态。
@@ -1676,12 +1728,16 @@ public class MeetingRoomView extends BorderPane {
             recordBadge.setText("● 未录制");
             recordBadge.setStyle(recordBadgeStyle(false));
 
-            // 有音频且本地模型就绪才能转写
-            boolean canTranscribe = audioPath != null && Files.exists(audioPath)
+            // 有音频且非纯静音且本地模型就绪才能转写
+            boolean hasAudioFile = audioPath != null && Files.exists(audioPath)
                     && safeSize(audioPath) > 0;
+            boolean canTranscribe = hasAudioFile && !silentAudio;
             boolean serviceReady = whisperService.checkAvailability() == null;
-            if (!canTranscribe) {
+            if (!hasAudioFile) {
                 transcribeStatus.setText("本次没有可用音频，未启动转写");
+                transcribeStatus.setStyle(transcribeStatusStyle("WARN"));
+            } else if (silentAudio) {
+                transcribeStatus.setText("⚠ 麦克风录制静音，已跳过转写（请检查麦克风静音）");
                 transcribeStatus.setStyle(transcribeStatusStyle("WARN"));
             } else if (!serviceReady) {
                 transcribeStatus.setText("本地 whisper.cpp 未就绪，可检查程序和模型文件后重试");
@@ -1697,13 +1753,21 @@ public class MeetingRoomView extends BorderPane {
 
             // 录制产物已保存，给出下一步引导
             if (canTranscribe && serviceReady && !disposing) {
+                String levelDesc = audioLevel != null
+                        ? String.format("（音频峰值 %.1f dB）", audioLevel.maxDb()) : "";
                 appendChatOnFxThread("系统",
-                        "录制文件已保存，正在自动生成会议纪要…");
-            } else if (!canTranscribe) {
+                        "视频 MP4 已嵌入音轨，独立 WAV 音频已保存" + levelDesc
+                                + "，正在自动生成会议纪要…");
+            } else if (!hasAudioFile) {
                 appendChatOnFxThread("系统",
                         "本次录制没有生成 WAV 音频，因此未启动转写。请确认会议中的麦克风开关已开启，"
                                 + "并检查录制开始时的 FFmpeg 设备/降级日志。WSL 下请使用 ./start.sh "
                                 + "启动，以调用 Windows FFmpeg 采集麦克风。");
+            } else if (silentAudio) {
+                appendChatOnFxThread("系统",
+                        String.format("⚠ 检测到独立音频 WAV 几乎完全静音（峰值 %.1f dB），"
+                                + "已跳过自动转写以免产生误识别。请检查 Windows 麦克风权限、机身静音开关（如 Fn+F4）"
+                                + "或录入音量后再试。", audioLevel.maxDb()));
             } else if (!serviceReady) {
                 appendChatOnFxThread("系统",
                         "音视频已保存，可在会议概要查询中安装本地 Whisper 程序和模型后重新转写。");
@@ -2226,6 +2290,10 @@ public class MeetingRoomView extends BorderPane {
                             }
                         }
                     }
+                    try {
+                        ffmpegService.abortAll();
+                    } catch (Exception ignored) {
+                    }
                 }, r -> startDaemonThread(r, "room-stop-recording"));
 
                 CompletableFuture<Void> stopWhisper = CompletableFuture.runAsync(() -> {
@@ -2274,6 +2342,10 @@ public class MeetingRoomView extends BorderPane {
                 ffmpegService.abort(s);
             } catch (Exception ignored) {
             }
+        }
+        try {
+            ffmpegService.abortAll();
+        } catch (Exception ignored) {
         }
         try {
             whisperService.abortActiveProcesses();

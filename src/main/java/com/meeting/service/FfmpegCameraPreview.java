@@ -53,6 +53,8 @@ public class FfmpegCameraPreview {
     /** 单帧最大字节数保护，防止解析错乱时无限增长。 */
     private static final int MAX_FRAME_BYTES = 8 * 1024 * 1024;
 
+    /** 串行化预览启动与停止，避免快速重进会议室时新旧 FFmpeg 抢占同一摄像头。 */
+    private static final Object DEVICE_HANDOVER_LOCK = new Object();
     /** 是否正在预览。 */
     private final AtomicBoolean running = new AtomicBoolean(false);
     /** 启停串行锁，避免快速开关摄像头时 start/stop 竞态。 */
@@ -101,10 +103,12 @@ public class FfmpegCameraPreview {
             List<String> cmd = buildPreviewCommand(port);
             log("[预览] 命令：" + String.join(" ", cmd));
 
-            ProcessBuilder pb = new ProcessBuilder(cmd);
-            pb.redirectErrorStream(true);
-            ffmpegProcess = pb.start();
-            activeFfmpegProcess = ffmpegProcess;
+            synchronized (DEVICE_HANDOVER_LOCK) {
+                ProcessBuilder pb = new ProcessBuilder(cmd);
+                pb.redirectErrorStream(true);
+                ffmpegProcess = ProcessCleanup.track(pb.start());
+                activeFfmpegProcess = ffmpegProcess;
+            }
 
             // 3. FFmpeg 的日志单独一个线程读掉，否则管道写满会卡住它
             startLogDrain(ffmpegProcess);
@@ -145,18 +149,8 @@ public class FfmpegCameraPreview {
             Process process = ffmpegProcess;
             ffmpegProcess = null;
             activeFfmpegProcess = null;
-            if (process != null && process.isAlive()) {
-                process.destroy();
-                try {
-                    // 预览进程无状态可丢失，给它 800ms 收尾即可，
-                    // 超时直接强杀——避免关窗或开关摄像头时卡住。
-                    if (!process.waitFor(800, java.util.concurrent.TimeUnit.MILLISECONDS)) {
-                        process.destroyForcibly();
-                    }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    process.destroyForcibly();
-                }
+            synchronized (DEVICE_HANDOVER_LOCK) {
+                ProcessCleanup.terminate(process, 800, 1500);
             }
 
             if (acceptThread != null) {
@@ -185,9 +179,9 @@ public class FfmpegCameraPreview {
         closeQuietly(activeClientSocket);
         closeQuietly(activeServerSocket);
         Process p = activeFfmpegProcess;
-        if (p != null && p.isAlive()) {
-            p.destroyForcibly();
-        }
+        activeFfmpegProcess = null;
+        ffmpegProcess = null;
+        ProcessCleanup.terminateNow(p, 1500);
     }
 
     public boolean isRunning() {
@@ -231,6 +225,8 @@ public class FfmpegCameraPreview {
             cmd.add(AppConfig.videoInputFormat());
 
             if (AppConfig.isWindowsFfmpeg()) {
+                cmd.add("-rtbufsize");
+                cmd.add("16M");
                 cmd.add("-video_size");
                 cmd.add("640x480");     // dshow 显式指定，避免部分摄像头挑到奇怪分辨率
                 cmd.add("-i");
@@ -291,9 +287,9 @@ public class FfmpegCameraPreview {
                 }
                 closeQuietly(serverSocket);
                 Process p = ffmpegProcess;
-                if (p != null) {
-                    p.destroyForcibly();
-                }
+                ffmpegProcess = null;
+                activeFfmpegProcess = null;
+                ProcessCleanup.terminateNow(p, 1000);
             }
         }
     }

@@ -2,6 +2,7 @@ package com.meeting;
 
 import com.meeting.config.AppConfig;
 import com.meeting.model.User;
+import com.meeting.service.ProcessCleanup;
 import com.meeting.ui.DashboardView;
 import com.meeting.ui.LoginView;
 import com.meeting.ui.MeetingRoomView;
@@ -48,6 +49,7 @@ public class MainApp extends Application {
 
     /** 当前正在展示的会议室视图；不在会议室时为 null。 */
     private volatile MeetingRoomView activeRoom;
+    private volatile MeetingRoomView lastShuttingDownRoom;
     private volatile CompletableFuture<Void> roomShutdownFuture;
 
     /**
@@ -167,6 +169,7 @@ public class MainApp extends Application {
         MeetingRoomView room = this.activeRoom;
         this.activeRoom = null;
         if (room != null) {
+            this.lastShuttingDownRoom = room;
             try {
                 this.roomShutdownFuture = room.shutdown();
             } catch (Exception e) {
@@ -335,8 +338,14 @@ public class MainApp extends Application {
 
         MeetingRoomView room = this.activeRoom;
         this.activeRoom = null;
-        CompletableFuture<Void> cleanup = room == null ? null : room.shutdown();
-        this.roomShutdownFuture = cleanup;
+        CompletableFuture<Void> cleanup = this.roomShutdownFuture;
+        if (room != null) {
+            this.lastShuttingDownRoom = room;
+            cleanup = room.shutdown();
+            this.roomShutdownFuture = cleanup;
+        } else {
+            room = this.lastShuttingDownRoom;
+        }
 
         startExitWatchdog(room, cleanup, 400, "app-exit-watchdog");
     }
@@ -393,16 +402,20 @@ public class MainApp extends Application {
         }
 
         // 在 FX 线程做毫秒级停止并把耗时子进程收尾交给后台线程
-        final MeetingRoomView room = this.activeRoom;
+        final MeetingRoomView active = this.activeRoom;
         this.activeRoom = null;
-        CompletableFuture<Void> cleanup = null;
-        if (room != null) {
+        CompletableFuture<Void> cleanup = this.roomShutdownFuture;
+        MeetingRoomView room = active;
+        if (active != null) {
+            this.lastShuttingDownRoom = active;
             try {
-                cleanup = room.shutdown();
+                cleanup = active.shutdown();
                 this.roomShutdownFuture = cleanup;
             } catch (Exception e) {
                 System.err.println("[MainApp] 关闭会议室时出错：" + e.getMessage());
             }
+        } else {
+            room = this.lastShuttingDownRoom;
         }
 
         startExitWatchdog(room, cleanup, room != null ? 300 : 500, "app-hard-exit");
@@ -418,8 +431,14 @@ public class MainApp extends Application {
         }
         MeetingRoomView room = this.activeRoom;
         this.activeRoom = null;
-        CompletableFuture<Void> cleanup = room == null ? null : room.shutdownBackgroundOnly();
-        this.roomShutdownFuture = cleanup;
+        CompletableFuture<Void> cleanup = this.roomShutdownFuture;
+        if (room != null) {
+            this.lastShuttingDownRoom = room;
+            cleanup = room.shutdownBackgroundOnly();
+            this.roomShutdownFuture = cleanup;
+        } else {
+            room = this.lastShuttingDownRoom;
+        }
         awaitAndFinalizeResources(room, cleanup, 4000);
         try {
             Platform.exit();
@@ -441,15 +460,20 @@ public class MainApp extends Application {
         }
         Thread hook = new Thread(() -> {
             if (!exiting.compareAndSet(false, true)) {
-                awaitAndFinalizeResources(null, this.roomShutdownFuture, 2000);
+                awaitAndFinalizeResources(this.lastShuttingDownRoom, this.roomShutdownFuture, 2000);
                 return;
             }
 
-            final MeetingRoomView room = this.activeRoom;
+            MeetingRoomView room = this.activeRoom;
             this.activeRoom = null;
-            final CompletableFuture<Void> cleanup = room == null
-                    ? null : room.shutdownBackgroundOnly();
-            this.roomShutdownFuture = cleanup;
+            CompletableFuture<Void> cleanup = this.roomShutdownFuture;
+            if (room != null) {
+                this.lastShuttingDownRoom = room;
+                cleanup = room.shutdownBackgroundOnly();
+                this.roomShutdownFuture = cleanup;
+            } else {
+                room = this.lastShuttingDownRoom;
+            }
 
             startExitWatchdog(room, cleanup, 600, "sigterm-halt-watchdog");
             awaitAndFinalizeResources(room, cleanup, 4000);
@@ -473,18 +497,22 @@ public class MainApp extends Application {
         watchdog.start();
     }
 
-    /** 等待后台收尾，超时后兜底强杀残留子进程并释放单实例文件锁。 */
+    /** 等待后台收尾，超时后兜底强杀残留子进程（含 WSL 跨系统 Windows 进程）并释放单实例文件锁。 */
     private void awaitAndFinalizeResources(MeetingRoomView room, CompletableFuture<Void> cleanup,
                                            long timeoutMs) {
+        boolean forceWindowsSweep = false;
         if (cleanup != null) {
             try {
                 cleanup.get(timeoutMs, TimeUnit.MILLISECONDS);
-            } catch (Exception ignored) {
+            } catch (Exception e) {
+                forceWindowsSweep = true;
             }
         }
-        if (room != null) {
-            room.forceAbortProcesses();
+        MeetingRoomView targetRoom = room != null ? room : this.lastShuttingDownRoom;
+        if (targetRoom != null) {
+            targetRoom.forceAbortProcesses();
         }
+        ProcessCleanup.abortAllAndAwait(1500, forceWindowsSweep);
         releaseInstanceLock();
     }
 

@@ -8,28 +8,28 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Locale;
 
-/** Opens a recorded video with the platform's associated media player. */
+/** Opens a recorded video or audio file with the platform's associated media player. */
 public final class MediaPlayerLauncher {
 
     private MediaPlayerLauncher() {
     }
 
-    public static void open(Path video) throws IOException {
-        if (video == null || !Files.isRegularFile(video)) {
-            throw new IOException("录像文件不存在：" + video);
+    public static void open(Path media) throws IOException {
+        if (media == null || !Files.isRegularFile(media)) {
+            throw new IOException("媒体文件不存在：" + media);
         }
 
         String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
         if (os.contains("linux")) {
             if (isWsl()) {
-                launch("explorer.exe", toWindowsPath(video));
+                launch("explorer.exe", toWindowsPath(media));
             } else {
-                launch("xdg-open", video.toAbsolutePath().toString());
+                launch("xdg-open", media.toAbsolutePath().toString());
             }
         } else if (os.contains("mac")) {
-            launch("open", video.toAbsolutePath().toString());
+            launch("open", media.toAbsolutePath().toString());
         } else if (os.contains("win")) {
-            launch("explorer.exe", video.toAbsolutePath().toString());
+            launch("explorer.exe", media.toAbsolutePath().toString());
         } else {
             throw new IOException("当前系统不支持启动默认播放器：" + os);
         }

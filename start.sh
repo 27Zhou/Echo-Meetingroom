@@ -71,6 +71,55 @@ find_app_pid() {
   pgrep -f "$ROOT.*com\.meeting\.MainApp" 2>/dev/null | head -1
 }
 
+# 若当前无应用实例运行，启动前先清理上次异常退出遗留的摄像头/麦克风/抓屏进程
+cleanup_stale_capture_procs() {
+  [ -n "$(find_app_pid)" ] && return 0
+  local stale
+  stale="$({
+    pgrep -f "ffmpeg.*data/(videos|audio)" 2>/dev/null
+    pgrep -f "ffmpeg.*tcp://127\.0\.0\.1" 2>/dev/null
+    pgrep -f "echo_share_" 2>/dev/null
+    pgrep -f "whisper-cli.*ggml-" 2>/dev/null
+  } | sort -un || true)"
+  if [ -n "$stale" ]; then
+    for p in $stale; do
+      kill -9 "$p" 2>/dev/null || true
+    done
+    ok "已清理 WSL 侧遗留采集进程"
+  fi
+  if grep -qiE "microsoft|wsl" /proc/sys/kernel/osrelease 2>/dev/null \
+     && command -v powershell.exe >/dev/null 2>&1; then
+    local root_win=""
+    command -v wslpath >/dev/null 2>&1 && root_win="$(wslpath -w "$ROOT" 2>/dev/null || true)"
+    local cleaned
+    cleaned="$(WSLENV="${WSLENV:+${WSLENV}:}ECHO_WIN_ROOT" ECHO_WIN_ROOT="$root_win" powershell.exe -NoProfile -NonInteractive -InputFormat None -Command '
+      $rootWin = $env:ECHO_WIN_ROOT
+      $procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue
+      foreach ($p in $procs) {
+        if ($p.ProcessId -eq $PID) { continue }
+        $cmd = [string]$p.CommandLine
+        if ($cmd -match "Win32_Process") { continue }
+        $name = [string]$p.Name
+        $isRoot = ($rootWin -and $cmd.Contains($rootWin))
+        $isFfmpeg = ($name -ieq "ffmpeg.exe") -and (
+          $cmd -match "Echo-Meetingroom" -or
+          $cmd -match "data[/\\](videos|audio|tmp)" -or
+          $cmd -match "-f mjpeg tcp://127\.0\.0\.1:" -or
+          $isRoot
+        )
+        $isPs = ($name -ieq "powershell.exe") -and ($cmd -match "echo_share_")
+        if ($isFfmpeg -or $isPs) {
+          try { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
+          Write-Output "$($p.ProcessId):$name"
+        }
+      }
+    ' </dev/null 2>/dev/null | tr -d '\r' || true)"
+    if [ -n "$cleaned" ]; then
+      ok "已释放上次遗留的 Windows 摄像头/麦克风占用（$cleaned）"
+    fi
+  fi
+}
+
 # ---------------------------- 状态查询 --------------------------------------
 if [ "$STATUS_ONLY" -eq 1 ]; then
   echo ""
@@ -200,6 +249,8 @@ fi
 
 # ---------------------------- 3. 摄像头/麦克风 -------------------------------
 step "准备音视频设备"
+
+cleanup_stale_capture_procs
 
 WIN_FFMPEG=""
 if [ "$NO_CAMERA" -eq 1 ]; then

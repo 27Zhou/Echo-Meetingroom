@@ -71,6 +71,55 @@ find_app_pid() {
   pgrep -f "$ROOT.*com\.meeting\.MainApp" 2>/dev/null | head -1
 }
 
+# 若当前无应用实例运行，启动前先清理上次异常退出遗留的摄像头/麦克风/抓屏进程
+cleanup_stale_capture_procs() {
+  [ -n "$(find_app_pid)" ] && return 0
+  local stale
+  stale="$({
+    pgrep -f "ffmpeg.*data/(videos|audio)" 2>/dev/null
+    pgrep -f "ffmpeg.*tcp://127\.0\.0\.1" 2>/dev/null
+    pgrep -f "echo_share_" 2>/dev/null
+    pgrep -f "whisper-cli.*ggml-" 2>/dev/null
+  } | sort -un || true)"
+  if [ -n "$stale" ]; then
+    for p in $stale; do
+      kill -9 "$p" 2>/dev/null || true
+    done
+    ok "已清理 WSL 侧遗留采集进程"
+  fi
+  if grep -qiE "microsoft|wsl" /proc/sys/kernel/osrelease 2>/dev/null \
+     && command -v powershell.exe >/dev/null 2>&1; then
+    local root_win=""
+    command -v wslpath >/dev/null 2>&1 && root_win="$(wslpath -w "$ROOT" 2>/dev/null || true)"
+    local cleaned
+    cleaned="$(WSLENV="${WSLENV:+${WSLENV}:}ECHO_WIN_ROOT" ECHO_WIN_ROOT="$root_win" powershell.exe -NoProfile -NonInteractive -InputFormat None -Command '
+      $rootWin = $env:ECHO_WIN_ROOT
+      $procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue
+      foreach ($p in $procs) {
+        if ($p.ProcessId -eq $PID) { continue }
+        $cmd = [string]$p.CommandLine
+        if ($cmd -match "Win32_Process") { continue }
+        $name = [string]$p.Name
+        $isRoot = ($rootWin -and $cmd.Contains($rootWin))
+        $isFfmpeg = ($name -ieq "ffmpeg.exe") -and (
+          $cmd -match "Echo-Meetingroom" -or
+          $cmd -match "data[/\\](videos|audio|tmp)" -or
+          $cmd -match "-f mjpeg tcp://127\.0\.0\.1:" -or
+          $isRoot
+        )
+        $isPs = ($name -ieq "powershell.exe") -and ($cmd -match "echo_share_")
+        if ($isFfmpeg -or $isPs) {
+          try { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
+          Write-Output "$($p.ProcessId):$name"
+        }
+      }
+    ' </dev/null 2>/dev/null | tr -d '\r' || true)"
+    if [ -n "$cleaned" ]; then
+      ok "已释放上次遗留的 Windows 摄像头/麦克风占用（$cleaned）"
+    fi
+  fi
+}
+
 # ---------------------------- 状态查询 --------------------------------------
 if [ "$STATUS_ONLY" -eq 1 ]; then
   echo ""
@@ -201,6 +250,8 @@ fi
 # ---------------------------- 3. 摄像头/麦克风 -------------------------------
 step "准备音视频设备"
 
+cleanup_stale_capture_procs
+
 WIN_FFMPEG=""
 if [ "$NO_CAMERA" -eq 1 ]; then
   warn "已指定 --no-camera，跳过设备探测"
@@ -232,7 +283,10 @@ else
     echo "  枚举摄像头/麦克风…"
     DEVICES=$("$WIN_FFMPEG" -hide_banner -list_devices true -f dshow -i dummy 2>&1 | tr -d '\r' || true)
     CAM=$(printf '%s\n' "$DEVICES" | grep -oP '(?<=")[^"]+(?=" \(video\))' | head -1 || true)
-    MIC=$(printf '%s\n' "$DEVICES" | grep -oP '(?<=")[^"]+(?=" \(audio\))' | head -1 || true)
+    MIC=$(printf '%s\n' "$DEVICES" \
+      | grep -oP '(?<=")[^"]+(?=" \(audio\))' \
+      | grep -iP 'microphone|麦克风|(?<![A-Za-z])mic(?![A-Za-z])' \
+      | head -1 || true)
 
     if [ -n "$CAM" ]; then
       export ECHO_CAMERA_DEVICE="$CAM"
@@ -245,9 +299,9 @@ else
       export ECHO_MIC_DEVICE="$MIC"
       ok "麦克风: $MIC"
     else
-      # 显式置空，表示“没有麦克风”，让程序直接走仅摄像头模式
-      export ECHO_MIC_DEVICE=""
-      warn "未检测到麦克风，将仅录制画面（无音轨）"
+      # 不写入空值，让 Java 端再次枚举设备并尝试默认麦克风名称。
+      unset ECHO_MIC_DEVICE
+      warn "未从设备列表识别出麦克风名称，应用将再次探测；请检查启动日志中的实际采集模式"
     fi
   fi
 fi
@@ -257,10 +311,21 @@ export ECHO_DB_URL="${ECHO_DB_URL:-jdbc:mysql://127.0.0.1:${HOST_PORT:-13306}/${
 export ECHO_DB_USER="${ECHO_DB_USER:-$DB_USER}"
 export ECHO_DB_PASSWORD="${ECHO_DB_PASSWORD:-$DB_PASS}"
 
-# ---------------------------- 5. 可选：AI 纪要 -------------------------------
-if [ -z "${ECHO_WHISPER_API_KEY:-}" ]; then
-  warn "未设置 ECHO_WHISPER_API_KEY，AI 纪要功能不可用（其余功能正常）"
-  warn "如需启用：export ECHO_WHISPER_API_KEY=sk-xxx"
+# ---------------------------- 5. 本地转写依赖 -------------------------------
+WHISPER_MODE_UPPER="$(printf '%s' "${ECHO_WHISPER_MODE:-LOCAL}" | tr '[:lower:]' '[:upper:]')"
+if [ "$WHISPER_MODE_UPPER" = "OFF" ]; then
+  warn "语音转写已关闭（ECHO_WHISPER_MODE=OFF）"
+else
+  WHISPER_BIN="${ECHO_WHISPER_BIN:-$ROOT/tools/whisper/whisper-cli}"
+  WHISPER_MODEL="${ECHO_WHISPER_MODEL:-$ROOT/tools/whisper/models/ggml-base-q5_1.bin}"
+  if [ ! -x "$WHISPER_BIN" ] || [ ! -f "$WHISPER_MODEL" ]; then
+    warn "本地 whisper.cpp 尚未就绪，录制可用但自动转写不可用"
+    warn "需要可执行文件：$WHISPER_BIN"
+    warn "需要模型文件：$WHISPER_MODEL"
+    warn "可运行 ./setup-whisper.sh 安装 Linux 本地转写依赖"
+  else
+    ok "本地转写已就绪（whisper.cpp）"
+  fi
 fi
 
 # ---------------------------- 6. 启动应用 -----------------------------------

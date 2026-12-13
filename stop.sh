@@ -55,13 +55,13 @@ find_app_pids() {
   pgrep -f "$ROOT.*com\.meeting\.MainApp" 2>/dev/null
 }
 
-# 找出本项目产生的 FFmpeg 子进程。
+# 找出本项目的采集与转写子进程（WSL 侧 FFmpeg / 抓屏 PowerShell / 本地 Whisper）。
 #
-# 本项目会用两种 FFmpeg 命令：
+# 本项目会用多类外部命令：
 #   1) 录制   … -f mp4  <项目>/data/videos/xxx.mp4
 #   2) 预览   … -f mjpeg tcp://127.0.0.1:PORT
-# 两者的共同点是都带 data/videos 或 tcp://127.0.0.1，因此不能只匹配项目目录名
-# （预览进程的命令行里根本没有项目名，会漏杀 → 关掉应用后摄像头仍被占用）。
+#   3) 抓屏   powershell.exe … echo_share_…
+#   4) 转写   whisper-cli … -m …ggml-…
 find_ffmpeg_pids() {
   local base self
   base="$(basename "$ROOT")"
@@ -69,16 +69,64 @@ find_ffmpeg_pids() {
   {
     pgrep -f "ffmpeg.*${base}" 2>/dev/null
     pgrep -f "ffmpeg.*data/videos" 2>/dev/null
+    pgrep -f "ffmpeg.*data/audio" 2>/dev/null
     pgrep -f "ffmpeg.*tcp://127\.0\.0\.1" 2>/dev/null
     pgrep -f "ffmpeg.*-f mjpeg" 2>/dev/null
+    pgrep -f "echo_share_" 2>/dev/null
+    pgrep -f "whisper-cli.*ggml-" 2>/dev/null
   } | sort -un | while read -r pid; do
-    # 排除自身与此刻已退出的 pid，只留真实存活的 ffmpeg
+    # 排除自身与此刻已退出的 pid，只留真实存活的采集/转写子进程
     [ "$pid" = "$self" ] && continue
     if [ -r "/proc/$pid/cmdline" ] && \
-       tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "ffmpeg"; then
+       tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -qE "ffmpeg|echo_share_|whisper-cli"; then
       echo "$pid"
     fi
   done
+}
+
+is_wsl_host() {
+  grep -qiE "microsoft|wsl" /proc/sys/kernel/osrelease 2>/dev/null \
+    && command -v powershell.exe >/dev/null 2>&1
+}
+
+# 查询或清理 Windows 宿主机上仍占着摄像头/麦克风/抓屏权限的本项目遗留进程。
+# 用法：win_capture_procs list  |  win_capture_procs kill
+win_capture_procs() {
+  local mode="${1:-list}"
+  is_wsl_host || return 0
+  local root_win=""
+  if command -v wslpath >/dev/null 2>&1; then
+    root_win="$(wslpath -w "$ROOT" 2>/dev/null || true)"
+  fi
+  WSLENV="${WSLENV:+${WSLENV}:}ECHO_WIN_MODE:ECHO_WIN_ROOT" \
+  ECHO_WIN_MODE="$mode" \
+  ECHO_WIN_ROOT="$root_win" \
+  powershell.exe -NoProfile -NonInteractive -InputFormat None -Command '
+    $mode = $env:ECHO_WIN_MODE
+    $rootWin = $env:ECHO_WIN_ROOT
+    $procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue
+    foreach ($p in $procs) {
+      if ($p.ProcessId -eq $PID) { continue }
+      $cmd = [string]$p.CommandLine
+      if ($cmd -match "Win32_Process") { continue }
+      $name = [string]$p.Name
+      $isRootMatch = ($rootWin -and $cmd.Contains($rootWin))
+      $isEchoFfmpeg = ($name -ieq "ffmpeg.exe") -and (
+        $cmd -match "Echo-Meetingroom" -or
+        $cmd -match "data[/\\](videos|audio|tmp)" -or
+        $cmd -match "-f mjpeg tcp://127\.0\.0\.1:" -or
+        $isRootMatch
+      )
+      $isEchoPs = ($name -ieq "powershell.exe") -and ($cmd -match "echo_share_")
+      $isEchoWhisper = ($name -imatch "whisper") -and ($cmd -match "Echo-Meetingroom|whisper_in_|ggml-")
+      if ($isEchoFfmpeg -or $isEchoPs -or $isEchoWhisper) {
+        if ($mode -eq "kill") {
+          try { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
+        }
+        Write-Output "$($p.ProcessId):$name"
+      }
+    }
+  ' </dev/null 2>/dev/null | tr -d '\r' || true
 }
 
 # ---------------------------- 状态查询 --------------------------------------
@@ -97,9 +145,16 @@ if [ "$STATUS_ONLY" -eq 1 ]; then
 
   FF="$(find_ffmpeg_pids)"
   if [ -n "$FF" ]; then
-    echo "  录制    : 🔴 有 FFmpeg 在跑（PID: $(echo "$FF" | tr '\n' ' ')）"
+    echo "  录制/采集: 🔴 有子进程在跑（PID: $(echo "$FF" | tr '\n' ' ')）"
   else
-    echo "  录制    : ⭕ 无"
+    echo "  录制/采集: ⭕ 无"
+  fi
+
+  WIN_PROCS="$(win_capture_procs list)"
+  if [ -n "$WIN_PROCS" ]; then
+    echo "  硬件权限 : 🔴 Windows 侧有未释放的采集进程（$(echo "$WIN_PROCS" | tr '\n' ' ')）"
+  else
+    echo "  硬件权限 : ⭕ 已释放（Windows 侧无残留摄像头/麦克风/抓屏进程）"
   fi
 
   if command -v docker >/dev/null 2>&1 \
@@ -163,21 +218,34 @@ else
   fi
 fi
 
-# ---------------------------- 2. 清理残留 FFmpeg ----------------------------
-step "清理录制进程"
+# ---------------------------- 2. 清理残留采集与权限进程 ---------------------
+step "清理采集与硬件权限进程"
 
 FF="$(find_ffmpeg_pids)"
 if [ -n "$FF" ]; then
   for p in $FF; do
     kill -TERM "$p" 2>/dev/null || true
   done
-  sleep 2
+  sleep 1
   for p in $(find_ffmpeg_pids); do
     kill -9 "$p" 2>/dev/null || true
   done
-  ok "已清理残留 FFmpeg 进程"
+  ok "已清理 WSL 侧残留采集/转写进程"
 else
-  ok "无残留 FFmpeg 进程"
+  ok "WSL 侧无残留采集进程"
+fi
+
+KILLED_WIN="$(win_capture_procs kill)"
+if [ -n "$KILLED_WIN" ]; then
+  sleep 1
+  REMAIN_WIN="$(win_capture_procs kill)"
+  if [ -n "$REMAIN_WIN" ]; then
+    warn "Windows 侧仍有进程未立即退出：$REMAIN_WIN"
+  else
+    ok "已清理 Windows 侧采集进程并释放摄像头/麦克风权限（$KILLED_WIN）"
+  fi
+else
+  ok "Windows 侧硬件权限已完全释放"
 fi
 
 # ---------------------------- 3. 清理 PID 文件 ------------------------------

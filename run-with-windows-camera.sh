@@ -35,10 +35,13 @@ echo "🔍 正在枚举 Windows 摄像头/麦克风设备..."
 DEVICES=$("$WIN_FFMPEG" -hide_banner -list_devices true -f dshow -i dummy 2>&1 | tr -d '\r' || true)
 
 CAM=$(echo "$DEVICES" | grep -oP '(?<=")[^"]+(?=" \(video\))' | head -1 || true)
-MIC=$(echo "$DEVICES" | grep -oP '(?<=")[^"]+(?=" \(audio\))' | head -1 || true)
+MIC=$(echo "$DEVICES" \
+  | grep -oP '(?<=")[^"]+(?=" \(audio\))' \
+  | grep -iP 'microphone|麦克风|(?<![A-Za-z])mic(?![A-Za-z])' \
+  | head -1 || true)
 
 echo "   摄像头: ${CAM:-未找到}"
-echo "   麦克风: ${MIC:-未找到（将自动降级为仅摄像头）}"
+echo "   麦克风: ${MIC:-未明确识别（应用会再次探测）}"
 
 # ---------- 3. 数据库配置 ----------
 # 如果你的 MySQL 端口/密码不是默认值，改这里或手动 export
@@ -50,12 +53,13 @@ export ECHO_DB_PASSWORD="${ECHO_DB_PASSWORD:-123456}"
 export ECHO_FFMPEG="$WIN_FFMPEG"
 [ -n "$CAM" ] && export ECHO_CAMERA_DEVICE="$CAM"
 [ -n "$MIC" ] && export ECHO_MIC_DEVICE="$MIC"
+[ -n "$MIC" ] || unset ECHO_MIC_DEVICE
 
 echo ""
 echo "🚀 启动应用..."
 echo "   ECHO_FFMPEG   = $ECHO_FFMPEG"
 echo "   ECHO_CAMERA   = ${ECHO_CAMERA_DEVICE:-<默认>}"
-echo "   ECHO_MIC      = ${ECHO_MIC_DEVICE:-<空，仅摄像头>}"
+echo "   ECHO_MIC      = ${ECHO_MIC_DEVICE:-<启动时自动探测>}"
 echo ""
 
 cd "$(dirname "$0")"

@@ -121,14 +121,16 @@ public final class AppConfig {
     /**
      * 判断「实际执行采集的 FFmpeg」是否运行在 Windows 上。
      * <p>
-     * 这是一个容易踩坑的点：在 WSL 里跑 Java（{@code os.name=Linux}），
+     * 这是一个容易踩坑的点：原生 Windows 即使只通过 PATH 找到名为 {@code ffmpeg}
+     * 的命令，也必须使用 dshow；在 WSL 里跑 Java（{@code os.name=Linux}），
      * 但把 {@code ECHO_FFMPEG} 指向 {@code /mnt/c/.../ffmpeg.exe} 时，
      * 真正采集设备的是 **Windows 侧的 dshow**，不是 Linux 的 v4l2。
-     * 因此不能只看 {@link #isWindows()}，必须还要看 ffmpeg 可执行文件本身。
+     * 因此同时判断宿主系统和 ffmpeg 可执行文件路径。
      */
     public static boolean isWindowsFfmpeg() {
         String exe = ffmpegPath().toLowerCase();
-        return exe.endsWith(".exe") || exe.contains("/mnt/c/") || exe.contains("\\windows\\");
+        return isWindows() || exe.endsWith(".exe")
+                || exe.contains("/mnt/c/") || exe.contains("\\windows\\");
     }
 
     /**
@@ -271,21 +273,9 @@ public final class AppConfig {
         }
 
         // 跨系统：WSL 路径 → Windows 路径
-        try {
-            Process p = new ProcessBuilder("wslpath", "-w", absolute)
-                    .redirectErrorStream(true)
-                    .start();
-            try (java.io.BufferedReader r = new java.io.BufferedReader(
-                    new java.io.InputStreamReader(p.getInputStream(),
-                            java.nio.charset.StandardCharsets.UTF_8))) {
-                String win = r.readLine();
-                p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS);
-                if (p.exitValue() == 0 && win != null && !win.isBlank()) {
-                    return win.trim();
-                }
-            }
-        } catch (Exception e) {
-            // 继续走兜底方案
+        String win = wslPathToWindows(path);
+        if (win != null) {
+            return win;
         }
 
         // 兜底：\\wsl.localhost\<发行版>\<路径>（Windows 10 22H2 / 11 默认可用）
@@ -294,28 +284,70 @@ public final class AppConfig {
         return "\\\\wsl.localhost\\" + distro + rel;
     }
 
+    /**
+     * 将 WSL 路径转换为 Windows 路径（带严格超时保护，防止子进程卡死）。
+     *
+     * @return Windows 路径；转换失败或超时返回 null
+     */
+    public static String wslPathToWindows(Path path) {
+        if (path == null) {
+            return null;
+        }
+        String absolute = path.toAbsolutePath().normalize().toString();
+        Process p = null;
+        try {
+            p = new ProcessBuilder("wslpath", "-w", absolute)
+                    .redirectErrorStream(true)
+                    .start();
+            final Process procRef = p;
+            final StringBuilder out = new StringBuilder();
+            Thread reader = new Thread(() -> {
+                try (java.io.InputStream in = procRef.getInputStream()) {
+                    out.append(new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8));
+                } catch (java.io.IOException ignored) {
+                }
+            }, "wslpath-reader");
+            reader.setDaemon(true);
+            reader.start();
+
+            if (!p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)) {
+                p.destroyForcibly();
+                return null;
+            }
+            reader.join(500);
+            String win = out.toString().trim();
+            return (p.exitValue() == 0 && !win.isBlank()) ? win : null;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            if (p != null) {
+                p.destroyForcibly();
+            }
+            return null;
+        } catch (Exception e) {
+            if (p != null && p.isAlive()) {
+                p.destroyForcibly();
+            }
+            return null;
+        }
+    }
+
     /* ==================== Whisper ==================== */
 
-    /** Whisper 运行模式。当前计划优先走 OpenAI 兼容 API，本地模型作为可选备用。 */
+    /** 本地 Whisper 转写模式。 */
     public enum WhisperMode {
-        /** 本地 whisper.cpp / faster-whisper 可执行程序（可选备用，需自行下载模型） */
+        /** 本地 whisper.cpp 可执行程序与 GGML 模型 */
         LOCAL,
-        /** 远程 HTTP API（OpenAI 兼容接口）—— 本项目默认走这条 */
-        API,
         /** 关闭语音转写（只做录制） */
         OFF
     }
 
-    /**
-     * 转写通道默认走 API：7 天工期下本地大模型（下载 / 编译 / 显存）风险过高。
-     * 需要离线演示时用环境变量覆盖：ECHO_WHISPER_MODE=LOCAL
-     */
+    /** 默认使用本地 whisper.cpp；仅支持 LOCAL 与 OFF（非法值一律回退 LOCAL）。 */
     public static WhisperMode whisperMode() {
-        String raw = env("ECHO_WHISPER_MODE", "API").trim().toUpperCase();
+        String raw = env("ECHO_WHISPER_MODE", "LOCAL").trim().toUpperCase();
         try {
             return WhisperMode.valueOf(raw);
         } catch (IllegalArgumentException e) {
-            return WhisperMode.API;
+            return WhisperMode.LOCAL;
         }
     }
 
@@ -323,13 +355,10 @@ public final class AppConfig {
         return whisperMode() == WhisperMode.LOCAL;
     }
 
-    public static boolean isWhisperApi() {
-        return whisperMode() == WhisperMode.API;
-    }
-
-    /** 本地模型文件（如 models/ggml-medium.bin），已被 .gitignore 排除。 */
+    /** 默认使用多语言量化模型，运行时文件已被 .gitignore 排除。 */
     public static Path whisperModelPath() {
-        return Paths.get(env("ECHO_WHISPER_MODEL", "tools/whisper/models/ggml-base.bin"))
+        return Paths.get(env("ECHO_WHISPER_MODEL",
+                        "tools/whisper/models/ggml-base-q5_1.bin"))
                 .toAbsolutePath().normalize();
     }
 
@@ -341,46 +370,20 @@ public final class AppConfig {
         String defaultBin = isWindows()
                 ? "tools\\whisper\\whisper-cli.exe"
                 : "tools/whisper/whisper-cli";
-        return env("ECHO_WHISPER_BIN", defaultBin);
-    }
-
-    /**
-     * API 模式下的服务端地址。
-     * <p>
-     * 兼容误填基础路径的情况（如填 {@code https://api.openai.com/v1} 忘了拼
-     * {@code /audio/transcriptions}），仅在路径以 {@code /v1} 结尾时自动补全。
-     */
-    public static String whisperApiUrl() {
-        String raw = env("ECHO_WHISPER_API_URL", "https://api.openai.com/v1/audio/transcriptions").trim();
-        if (raw.endsWith("/v1")) {
-            return raw + "/audio/transcriptions";
+        String configured = env("ECHO_WHISPER_BIN", defaultBin);
+        if (isWindows() && !configured.toLowerCase().endsWith(".exe")) {
+            Path configuredPath = Paths.get(configured);
+            Path fileName = configuredPath.getFileName();
+            if (fileName != null) {
+                Path exeCandidate = configuredPath.resolveSibling(fileName + ".exe");
+                return exeCandidate.toString();
+            }
         }
-        if (raw.endsWith("/v1/")) {
-            return raw + "audio/transcriptions";
-        }
-        return raw;
+        return configured;
     }
 
-    public static String whisperApiKey() {
-        return env("ECHO_WHISPER_API_KEY", "");
-    }
-
-    public static String whisperApiModel() {
-        return env("ECHO_WHISPER_API_MODEL", "whisper-1");
-    }
-
-    /**
-     * 是否要求服务端返回 {@code verbose_json}（带 segment 时间戳）。
-     * <p>
-     * OpenAI 官方与多数兼容服务支持；若某服务不支持会导致 400，可设
-     * {@code ECHO_WHISPER_VERBOSE=false} 退回纯文本模式。
-     */
-    public static boolean whisperApiVerbose() {
-        return !"false".equalsIgnoreCase(env("ECHO_WHISPER_VERBOSE", "true"));
-    }
-
-    /** 转写请求超时（秒）。长音频需要更久，默认 180 秒。 */
-    public static int whisperApiTimeoutSeconds() {
+    /** 本地转写超时（秒）。长音频需要更久，默认 180 秒。 */
+    public static int whisperTimeoutSeconds() {
         try {
             return Integer.parseInt(env("ECHO_WHISPER_TIMEOUT", "180"));
         } catch (NumberFormatException e) {
@@ -388,69 +391,20 @@ public final class AppConfig {
         }
     }
 
-    /**
-     * 转写提示词（prompt）。可用于引导专有名词、标点风格，多数兼容服务支持。
-     * 为空则不发送该字段。
-     */
-    public static String whisperApiPrompt() {
-        return env("ECHO_WHISPER_PROMPT", "");
-    }
-
     /** 转写语言（如 zh / en）。为空则自动检测。 */
-    public static String whisperApiLanguage() {
+    public static String whisperLanguage() {
         return env("ECHO_WHISPER_LANGUAGE", "zh");
-    }
-
-    /**
-     * API 配置是否完整可用（地址与密钥都存在）。
-     * <p>
-     * 允许「任意 OpenAI 兼容服务」：只要实现了
-     * {@code POST {base}/audio/transcriptions}（multipart/form-data，
-     * 字段 file + model），就能直接用，无需改代码。
-     * <p>
-     * 常见可用服务：
-     * <ul>
-     *   <li>OpenAI 官方：https://api.openai.com/v1/audio/transcriptions</li>
-     *   <li>Groq：https://api.groq.com/openai/v1/audio/transcriptions（model=whisper-large-v3）</li>
-     *   <li>DeepInfra：https://api.deepinfra.com/v1/openai/audio/transcriptions</li>
-     *   <li>本地 Ollama / vLLM / faster-whisper-server：http://127.0.0.1:PORT/v1/audio/transcriptions</li>
-     * </ul>
-     */
-    public static boolean isWhisperApiConfigured() {
-        String url = whisperApiUrl();
-        String key = whisperApiKey();
-        return url != null && !url.isBlank() && key != null && !key.isBlank();
-    }
-
-    /**
-     * 转写 API 的展示名（用于界面提示，不带密钥信息）。
-     */
-    public static String whisperApiDisplayName() {
-        String url = whisperApiUrl();
-        if (url.contains("openai.com")) {
-            return "OpenAI 官方";
-        }
-        if (url.contains("groq.com")) {
-            return "Groq";
-        }
-        if (url.contains("deepinfra.com")) {
-            return "DeepInfra";
-        }
-        if (url.contains("127.0.0.1") || url.contains("localhost")) {
-            return "本地 OpenAI 兼容服务";
-        }
-        try {
-            java.net.URI uri = java.net.URI.create(url);
-            return uri.getHost() == null ? "自定义 OpenAI 兼容服务" : uri.getHost();
-        } catch (Exception e) {
-            return "自定义 OpenAI 兼容服务";
-        }
     }
 
     /* ==================== 其他 ==================== */
 
     public static boolean isWindows() {
         return System.getProperty("os.name", "").toLowerCase().contains("win");
+    }
+
+    /** 跨平台空输入重定向（/dev/null 或 NUL）；ProcessBuilder.Redirect.DISCARD 仅用于输出流。 */
+    public static ProcessBuilder.Redirect nullInput() {
+        return ProcessBuilder.Redirect.from(new java.io.File(isWindows() ? "NUL" : "/dev/null"));
     }
 
     private static String env(String key, String fallback) {

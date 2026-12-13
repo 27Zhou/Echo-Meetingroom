@@ -5,6 +5,7 @@ import com.meeting.dao.MeetingDao;
 import com.meeting.model.User;
 import com.meeting.service.FfmpegCameraPreview;
 import com.meeting.service.FfmpegService;
+import com.meeting.service.MediaPlayerLauncher;
 import com.meeting.service.ScreenCapturer;
 import com.meeting.service.WhisperService;
 import javafx.animation.Animation;
@@ -15,7 +16,9 @@ import javafx.embed.swing.SwingFXUtils;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.control.Alert;
+import javafx.scene.control.ButtonBar;
 import javafx.scene.control.Button;
+import javafx.scene.control.ButtonType;
 import javafx.scene.control.Label;
 import javafx.scene.control.ScrollPane;
 import javafx.scene.control.Separator;
@@ -35,10 +38,11 @@ import javafx.scene.text.Font;
 import javafx.scene.text.FontWeight;
 import javafx.util.Duration;
 
-import java.awt.Robot;
 import java.awt.image.BufferedImage;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -106,13 +110,11 @@ public class MeetingRoomView extends BorderPane {
     private java.util.concurrent.CompletableFuture<Integer> meetingCreateFuture;
 
     /* ---------- 转写 ---------- */
-    private Button transcribeBtn;
-    private Button exportBtn;
     private TextArea transcriptArea;
     private TabPane sideTabs;
     private Label transcribeStatus = new Label();
     private volatile boolean transcribing = false;
-    /** 最近一次转写结果（用于导出）。 */
+    /** 最近一次转写结果。 */
     private WhisperService.Transcript lastTranscript;
     /** 最近一次录制的音频文件（转写输入）。 */
     private Path lastAudioPath;
@@ -129,6 +131,7 @@ public class MeetingRoomView extends BorderPane {
     private ScheduledFuture<?> shareFuture;
     private volatile ScreenCapturer activeCapturer;
     private volatile boolean sharing = false;
+    private volatile boolean screenShareReady = false;
 
     /* ---------- 画面帧合并与图像缓冲复用（防止 FX 队列积压与频繁 GC） ---------- */
     private final AtomicReference<BufferedImage> pendingCanvasFrame = new AtomicReference<>();
@@ -178,6 +181,7 @@ public class MeetingRoomView extends BorderPane {
     private final FfmpegCameraPreview cameraPreview = new FfmpegCameraPreview();
     /** 预览是否已就绪（收到第一帧）。 */
     private volatile boolean previewActive = false;
+    private final Object cameraPreviewLock = new Object();
 
     /**
      * 视图是否已进入关闭流程。
@@ -186,6 +190,11 @@ public class MeetingRoomView extends BorderPane {
      * 否则会出现「关窗时又拉起一个 FFmpeg」的僵尸进程。
      */
     private volatile boolean disposing = false;
+    private final AtomicBoolean exitedRoom = new AtomicBoolean(false);
+    private final AtomicBoolean shutdownStarted = new AtomicBoolean(false);
+    private final CompletableFuture<Void> shutdownFuture = new CompletableFuture<>();
+    private volatile FfmpegService.RecordingSession shuttingDownSession;
+    private volatile ScreenCapturer shuttingDownCapturer;
     /** 预览状态角标（左下角小标签）。 */
     private final Label previewBadge = new Label();
 
@@ -193,6 +202,7 @@ public class MeetingRoomView extends BorderPane {
     private volatile FfmpegService.RecordingSession session;
     private volatile boolean startingRecording = false;
     private volatile boolean savingRecording = false;
+    private volatile boolean lastRecordingSilent = false;
     private Timeline recordClockTimeline;
     private int recordedSeconds = 0;
     private final Label recordBadge = new Label();
@@ -248,6 +258,33 @@ public class MeetingRoomView extends BorderPane {
         if (camOn) {
             startCameraPreview();
         }
+    }
+
+    private void handleScreenShareFailure(String message) {
+        FfmpegService.RecordingSession activeSession = session;
+        if (activeSession == null || !activeSession.isScreenCaptured()) {
+            stopScreenShare();
+            if (!disposing) {
+                showError("屏幕共享中断", message);
+            }
+            return;
+        }
+
+        setRecordingControlsBusy(true, "屏幕共享中断，正在保存录制…");
+        Thread t = new Thread(() -> {
+            String paths = stopRecordingInternal();
+            Path video = lastVideoPath;
+            Path audio = lastAudioPath;
+            Platform.runLater(() -> {
+                stopScreenShare();
+                if (!disposing) {
+                    showRecordingSaved("屏幕共享中断", message + "\n\n为保护隐私，屏幕录制已自动停止。",
+                            paths, video, audio);
+                }
+            });
+        }, "ffmpeg-stop-screen-share-failure");
+        t.setDaemon(true);
+        t.start();
     }
 
     /* =========================================================
@@ -561,7 +598,7 @@ public class MeetingRoomView extends BorderPane {
         transcriptArea = new TextArea();
         transcriptArea.setEditable(false);
         transcriptArea.setWrapText(true);
-        transcriptArea.setPromptText("录制并停止后，底部紫色「📝 生成纪要」将亮起，点击即可转写并在此显示正文。");
+        transcriptArea.setPromptText("会议录制结束并保存后，将自动生成转写纪要并显示在此处。");
         transcriptArea.setStyle("-fx-control-inner-background: #1c1d23;"
                 + "-fx-text-fill: #e4e7f0;"
                 + "-fx-font-size: 13px;"
@@ -621,14 +658,14 @@ public class MeetingRoomView extends BorderPane {
         tab.setClosable(false);
     }
 
-    /** 桌面端转写状态提示（未录制/可转写/未配置密钥等）。 */
+    /** 本地转写状态提示（本地 whisper.cpp / 未就绪）。 */
     private String describeTranscribeStatus() {
         String availability = whisperService.checkAvailability();
         if (availability != null) {
             return "⚠ " + availability.split("\n")[0];
         }
-        return "就绪 · " + AppConfig.whisperMode()
-                + (AppConfig.isWhisperApi() ? "（" + AppConfig.whisperApiDisplayName() + "）" : "");
+        return "本地转写就绪 · whisper.cpp · "
+                + AppConfig.whisperModelPath().getFileName();
     }
 
     private Region buildMemberRow(String name, String tag, boolean isHost) {
@@ -677,18 +714,11 @@ public class MeetingRoomView extends BorderPane {
         recordBtn = buildToolButton("⏺ 开始录制", false);
         recordBtn.setOnAction(e -> toggleRecording());
 
-        transcribeBtn = buildToolButton("📝 生成纪要", false);
-        transcribeBtn.setOnAction(e -> startTranscription());
-
-        exportBtn = buildToolButton("💾 导出纪要", false);
-        exportBtn.setOnAction(e -> exportTranscript());
-
         leaveBtn = new Button("结束会议");
         leaveBtn.getStyleClass().add("room-btn-leave");
         leaveBtn.setOnAction(e -> confirmLeave());
 
         HBox bar = new HBox(10, micBtn, camBtn, shareBtn, recordBtn,
-                transcribeBtn, exportBtn,
                 new Separator(javafx.geometry.Orientation.VERTICAL), leaveBtn);
         bar.setAlignment(Pos.CENTER);
         bar.setPadding(new Insets(10, 22, 10, 22));
@@ -735,11 +765,19 @@ public class MeetingRoomView extends BorderPane {
      */
     private void refreshControlBarVisuals() {
         boolean recording = session != null;
-        boolean canCapture = camOn || micOn;
+        boolean canCapture = camOn || micOn || sharing;
         boolean hasAudio = lastAudioPath != null && Files.exists(lastAudioPath)
                 && safeSize(lastAudioPath) > 0;
         boolean serviceReady = whisperService.checkAvailability() == null;
         boolean hasTranscript = lastTranscript != null;
+        String captureSources = sharing ? "屏幕共享" : "";
+        if (camOn) {
+            captureSources += (captureSources.isEmpty() ? "" : " + ")
+                    + (sharing ? "摄像头画中画" : "摄像头");
+        }
+        if (micOn) {
+            captureSources += (captureSources.isEmpty() ? "" : " + ") + "麦克风";
+        }
 
         if (micBtn != null) {
             micBtn.setDisable(recording || startingRecording || savingRecording || disposing);
@@ -760,12 +798,14 @@ public class MeetingRoomView extends BorderPane {
         }
 
         if (shareBtn != null) {
-            shareBtn.setDisable(disposing);
+            boolean shareLocked = recording || startingRecording || savingRecording || disposing;
+            shareBtn.setDisable(shareLocked);
             shareBtn.setText(sharing ? "🖥 停止共享" : "🖥 共享屏幕");
             applyRoomBtnClass(shareBtn, sharing ? "room-btn-active-teal" : "room-btn-idle");
-            shareBtn.setTooltip(new Tooltip(sharing
-                    ? "屏幕共享中，点击停止共享"
-                    : "开始共享当前电脑桌面"));
+            shareBtn.setTooltip(new Tooltip(shareLocked
+                    ? "录制期间锁定屏幕共享状态；停止录制后才能更改"
+                    : (sharing ? "屏幕共享中，录制前停止共享将不录入桌面画面"
+                            : "开始共享当前电脑桌面；录制时将同时录入共享画面")));
         }
 
         if (recordBtn != null) {
@@ -783,44 +823,14 @@ public class MeetingRoomView extends BorderPane {
             }
             applyRoomBtnClass(recordBtn, recording ? "room-btn-recording" : "room-btn-record-ready");
             if (!recording && !canCapture) {
-                recordBtn.setTooltip(new Tooltip("摄像头与麦克风均已关闭，请至少开启一项后才可录制"));
+                recordBtn.setTooltip(new Tooltip("请开启摄像头、麦克风或屏幕共享后再录制"));
             } else if (transcribing) {
                 recordBtn.setTooltip(new Tooltip("正在转写会议纪要，请等待转写结束后再录制"));
             } else if (recording) {
-                recordBtn.setTooltip(new Tooltip("正在录制中，点击停止并保存 MP4 与 WAV 文件"));
+                recordBtn.setTooltip(new Tooltip("正在录制中，点击停止并保存 MP4/WAV 文件"));
             } else {
-                recordBtn.setTooltip(new Tooltip("开始录制（将采集："
-                        + (camOn && micOn ? "摄像头 + 麦克风" : (camOn ? "仅摄像头" : "仅麦克风")) + "）"));
+                recordBtn.setTooltip(new Tooltip("开始录制（将采集：" + captureSources + "）"));
             }
-        }
-
-        if (transcribeBtn != null) {
-            boolean canClickTranscribe = hasAudio && !recording && !startingRecording
-                    && !savingRecording && !transcribing && !disposing;
-            transcribeBtn.setDisable(!canClickTranscribe);
-            transcribeBtn.setText(transcribing ? "⏳ 转写中…" : "📝 生成纪要");
-            applyRoomBtnClass(transcribeBtn, serviceReady
-                    ? "room-btn-highlight-purple" : "room-btn-highlight-amber");
-            if (!hasAudio) {
-                transcribeBtn.setTooltip(new Tooltip("请先完成一次录制生成 WAV 音频，该按钮才会亮起"));
-            } else if (recording || savingRecording || startingRecording) {
-                transcribeBtn.setTooltip(new Tooltip("请等待录制停止并保存完成"));
-            } else if (transcribing) {
-                transcribeBtn.setTooltip(new Tooltip("正在调用转写服务生成纪要…"));
-            } else if (!serviceReady) {
-                transcribeBtn.setTooltip(new Tooltip("音频已保存，但尚未配置转写密钥（点击可查看配置指引）"));
-            } else {
-                transcribeBtn.setTooltip(new Tooltip("音频已就绪，点击一键转写生成会议纪要"));
-            }
-        }
-
-        if (exportBtn != null) {
-            boolean canClickExport = hasTranscript && !transcribing && !disposing;
-            exportBtn.setDisable(!canClickExport);
-            applyRoomBtnClass(exportBtn, "room-btn-highlight-green");
-            exportBtn.setTooltip(new Tooltip(canClickExport
-                    ? "导出当前会议纪要为 Markdown 文件（data/summaries）"
-                    : "生成会议纪要后，此按钮会亮起并支持一键导出"));
         }
 
         if (leaveBtn != null) {
@@ -841,22 +851,25 @@ public class MeetingRoomView extends BorderPane {
             hintText = "⏳ 正在语音转写生成会议纪要，请稍候…";
             hintColor = "#c4b5fd";
         } else if (recording) {
-            hintText = "● 录制进行中：采集开关已锁定 · 点击「⏹ 停止录制」后「📝 生成纪要」将亮起";
+            hintText = "● 录制进行中：采集画面已锁定 · 停止录制后自动生成纪要";
             hintColor = "#fca5a5";
         } else if (!canCapture) {
-            hintText = "⚠ 麦克风与摄像头均已关闭（录制按钮已暗淡），请至少开启一项才可录制";
+            hintText = "⚠ 摄像头、麦克风和屏幕共享均已关闭，请至少开启一项";
             hintColor = "#fbbf24";
         } else if (hasTranscript) {
-            hintText = "✅ 会议纪要已生成 · 可在右侧「纪要」页查看，或点击绿色「💾 导出纪要」另存";
+            hintText = "✅ 会议纪要已生成并自动保存，可在右侧「纪要」页或「会议概要查询」查看";
             hintColor = "#4ade80";
+        } else if (hasAudio && lastRecordingSilent) {
+            hintText = "⚠ 录制音频几乎静音，未生成纪要 · 请检查麦克风开关（如 Fn+F4）";
+            hintColor = "#fbbf24";
         } else if (hasAudio && serviceReady) {
-            hintText = "✅ 音视频已保存 · 紫色「📝 生成纪要」已亮起，点击即可转写文字";
+            hintText = "✅ 音视频已保存 · 会议纪要将在录制结束后自动生成";
             hintColor = "#c4b5fd";
         } else if (hasAudio) {
-            hintText = "ℹ 音视频已保存 · 尚未配置 API 密钥，可点「📝 生成纪要」看说明或回大厅查询页补转";
+            hintText = "ℹ 音视频已保存 · 转写服务未就绪，可在会议概要查询中补转";
             hintColor = "#fbbf24";
         } else {
-            hintText = "就绪 · 彩色高亮按钮可点击，暗淡按钮需先完成录制或转写后亮起";
+            hintText = "就绪 · 彩色高亮按钮可点击，暗淡按钮需先满足前置条件";
             hintColor = "#9aa3b8";
         }
         controlHintLabel.setText(hintText);
@@ -891,14 +904,22 @@ public class MeetingRoomView extends BorderPane {
         stopCountdown();
         stopScreenShare();
 
+        if (disposing) {
+            return;
+        }
         // 录制停止可能阻塞（FFmpeg 收尾），必须放后台线程，不能阻塞 UI
         if (session == null) {
             Platform.runLater(() -> {
+                if (disposing) {
+                    return;
+                }
                 Alert alert = new Alert(Alert.AlertType.INFORMATION);
                 alert.setTitle("会议时间到");
                 alert.setHeaderText("本次会议已到达设定时长，会议自动结束");
                 alert.showAndWait();
-                exitRoom();
+                if (!disposing) {
+                    exitRoom();
+                }
             });
             return;
         }
@@ -908,13 +929,14 @@ public class MeetingRoomView extends BorderPane {
             String recordInfo = stopRecordingInternal();
             // 按钮状态已由 stopRecordingInternal 在 FX 线程恢复，这里只负责弹窗与退出
             Platform.runLater(() -> {
-                Alert alert = new Alert(Alert.AlertType.INFORMATION);
-                alert.setTitle("会议时间到");
-                alert.setHeaderText("本次会议已到达设定时长，会议自动结束");
-                alert.setContentText(recordInfo.isBlank()
-                        ? "未生成录制文件。" : "录制文件：\n" + recordInfo);
-                alert.showAndWait();
-                exitRoom();
+                if (disposing) {
+                    return;
+                }
+                showRecordingSaved("会议时间到", "本次会议已到达设定时长，会议自动结束",
+                        recordInfo, lastVideoPath, lastAudioPath);
+                if (!disposing) {
+                    exitRoom();
+                }
             });
         }, "ffmpeg-stop-countdown");
         t.setDaemon(true);
@@ -945,6 +967,11 @@ public class MeetingRoomView extends BorderPane {
      * ========================================================= */
 
     private void toggleScreenShare() {
+        if (session != null || startingRecording || savingRecording) {
+            showError("录制期间不能更改屏幕共享",
+                    "为避免共享画面与录制内容不一致，录制期间请先停止录制，再开始或停止屏幕共享。");
+            return;
+        }
         if (sharing) {
             stopScreenShare();
         } else {
@@ -966,6 +993,7 @@ public class MeetingRoomView extends BorderPane {
         this.activeCapturer = capturer;
 
         sharing = true;
+        screenShareReady = false;
         pendingCanvasFrame.set(null);
         updateShareButton(true);
         applyStageLayout();
@@ -1002,8 +1030,7 @@ public class MeetingRoomView extends BorderPane {
                         return;
                     }
                     previewBadge.setVisible(false);
-                    stopScreenShare();
-                    showError("无法开启屏幕共享",
+                    handleScreenShareFailure(
                             "当前环境抓不到屏幕画面。\n\n"
                             + "可能原因：\n"
                             + "· WSL 下无法访问 Windows 桌面（需启用 WSLg 与 interop）\n"
@@ -1020,6 +1047,7 @@ public class MeetingRoomView extends BorderPane {
                     return;
                 }
                 showOnCanvas(first);
+                screenShareReady = true;
                 previewBadge.setText("🖥 屏幕共享 · " + capturer.backendDescription());
                 previewBadge.setVisible(true);
                 applyStageLayout();
@@ -1044,7 +1072,7 @@ public class MeetingRoomView extends BorderPane {
                     if (frame == null) {
                         Platform.runLater(() -> {
                             appendChat("系统", "当前环境无法抓取屏幕画面，已停止共享。");
-                            stopScreenShare();
+                            handleScreenShareFailure("当前环境无法抓取屏幕画面。");
                         });
                         return;
                     }
@@ -1052,7 +1080,7 @@ public class MeetingRoomView extends BorderPane {
                 } catch (Throwable ex) {
                     Platform.runLater(() -> {
                         appendChat("系统", "抓屏失败：" + ex.getMessage());
-                        stopScreenShare();
+                        handleScreenShareFailure("抓屏失败：" + ex.getMessage());
                     });
                 }
             }, interval, interval, TimeUnit.MILLISECONDS);
@@ -1075,6 +1103,7 @@ public class MeetingRoomView extends BorderPane {
 
     private void stopScreenShare() {
         sharing = false;
+        screenShareReady = false;
         pendingCanvasFrame.set(null);
         pendingPipFrame.set(null);
         if (shareFuture != null) {
@@ -1092,11 +1121,7 @@ public class MeetingRoomView extends BorderPane {
             closeCapturer.setDaemon(true);
             closeCapturer.start();
         }
-        // 共享结束后，若摄像头仍开启则恢复预览
-        // 注意：关闭流程中不能恢复，否则会重新拉起 FFmpeg
-        if (camOn && !disposing) {
-            Platform.runLater(this::startCameraPreview);
-        }
+        // 共享切换期间预览流可能已断开但仍保留 running 状态，先回收旧进程再重启。
         Platform.runLater(() -> {
             if (sharing) {
                 return;
@@ -1105,7 +1130,44 @@ public class MeetingRoomView extends BorderPane {
             pipCanvas.setImage(null);
             updateShareButton(false);
             updateCanvasPlaceholder();
+            if (camOn && !disposing) {
+                restartCameraPreview();
+            }
         });
+    }
+
+    private void restartCameraPreview() {
+        previewActive = false;
+        Thread restart = new Thread(() -> {
+            synchronized (cameraPreviewLock) {
+                if (disposing || !camOn || startingRecording || session != null
+                        || savingRecording) {
+                    return;
+                }
+                cameraPreview.stop();
+                if (disposing || !camOn || startingRecording || session != null
+                        || savingRecording) {
+                    return;
+                }
+                try {
+                    cameraPreview.start(this::onPreviewFrame, this::onPreviewLog);
+                } catch (Exception e) {
+                    String msg = e.getMessage() == null ? e.toString() : e.getMessage();
+                    Platform.runLater(() -> {
+                        if (disposing || !camOn || sharing) {
+                            return;
+                        }
+                        previewActive = false;
+                        previewBadge.setVisible(false);
+                        canvasPlaceholder.setText("摄像头不可用");
+                        updateCanvasPlaceholder();
+                        appendChat("系统", "恢复摄像头预览失败：" + firstLine(msg));
+                    });
+                }
+            }
+        }, "camera-preview-restart");
+        restart.setDaemon(true);
+        restart.start();
     }
 
     private void updateShareButton(boolean active) {
@@ -1146,11 +1208,11 @@ public class MeetingRoomView extends BorderPane {
      * <p>
      * 用独立 FFmpeg 进程把摄像头编码成 MJPEG 推到本地 TCP 端口，
      * {@link FfmpegCameraPreview} 在另一端切帧解码后回调到此处。
-     * 与录制互不干扰，可同时运行。
+     * 为兼容独占摄像头的驱动，正式录制时会先停止预览。
      */
     private void startCameraPreview() {
         // 关闭流程中不得再拉起新进程
-        if (disposing) {
+        if (disposing || startingRecording || session != null || savingRecording) {
             return;
         }
         if (cameraPreview.isRunning()) {
@@ -1168,23 +1230,26 @@ public class MeetingRoomView extends BorderPane {
         }
 
         Thread t = new Thread(() -> {
-            if (disposing || !camOn) {
-                return;
-            }
-            try {
-                cameraPreview.start(this::onPreviewFrame, this::onPreviewLog);
-            } catch (Exception e) {
-                if (disposing || !camOn) {
+            synchronized (cameraPreviewLock) {
+                if (disposing || startingRecording || session != null
+                        || savingRecording || !camOn) {
                     return;
                 }
-                final String msg = e.getMessage() == null ? e.toString() : e.getMessage();
-                Platform.runLater(() -> {
-                    previewActive = false;
-                    previewBadge.setVisible(false);
-                    canvasPlaceholder.setText("摄像头不可用");
-                    updateCanvasPlaceholder();
-                    appendChat("系统", "摄像头启动失败：" + firstLine(msg));
-                });
+                try {
+                    cameraPreview.start(this::onPreviewFrame, this::onPreviewLog);
+                } catch (Exception e) {
+                    if (disposing || !camOn) {
+                        return;
+                    }
+                    final String msg = e.getMessage() == null ? e.toString() : e.getMessage();
+                    Platform.runLater(() -> {
+                        previewActive = false;
+                        previewBadge.setVisible(false);
+                        canvasPlaceholder.setText("摄像头不可用");
+                        updateCanvasPlaceholder();
+                        appendChat("系统", "摄像头启动失败：" + firstLine(msg));
+                    });
+                }
             }
         }, "camera-preview-start");
         t.setDaemon(true);
@@ -1284,10 +1349,7 @@ public class MeetingRoomView extends BorderPane {
             pendingCanvasFrame.set(null);
         }
         Thread stopThread = new Thread(() -> {
-            try {
-                cameraPreview.stop();
-            } catch (Exception ignored) {
-            }
+            stopCameraPreviewProcess();
         }, "camera-preview-stop");
         stopThread.setDaemon(true);
         stopThread.start();
@@ -1299,6 +1361,12 @@ public class MeetingRoomView extends BorderPane {
             }
             updateCanvasPlaceholder();
         });
+    }
+
+    private void stopCameraPreviewProcess() {
+        synchronized (cameraPreviewLock) {
+            cameraPreview.stop();
+        }
     }
 
     /* =========================================================
@@ -1315,11 +1383,9 @@ public class MeetingRoomView extends BorderPane {
                 // 注意：按钮状态已由 stopRecordingInternal 在 FX 线程恢复，
                 // 这里只弹窗提示，避免重复设置造成竞态。
                 Platform.runLater(() -> {
-                    Alert alert = new Alert(Alert.AlertType.INFORMATION);
-                    alert.setTitle("录制已停止");
-                    alert.setHeaderText("文件已保存");
-                    alert.setContentText(paths.isBlank() ? "未生成有效文件。" : paths);
-                    alert.showAndWait();
+                    if (!disposing) {
+                        showRecordingSaved("录制已停止", "文件已保存", paths, lastVideoPath, lastAudioPath);
+                    }
                 });
             }, "ffmpeg-stop");
             t.setDaemon(true);
@@ -1327,6 +1393,73 @@ public class MeetingRoomView extends BorderPane {
         } else {
             startRecording();
         }
+    }
+
+    private void showRecordingSaved(String title, String header, String paths,
+                                    Path videoPath, Path audioPath) {
+        if (disposing) {
+            return;
+        }
+        Alert alert = new Alert(Alert.AlertType.INFORMATION);
+        alert.setTitle(title);
+        alert.setHeaderText(header);
+        alert.setContentText(paths == null || paths.isBlank()
+                ? "未生成有效录制文件。" : "录制文件：\n" + paths);
+
+        ButtonType replayVideo = new ButtonType("立即回看录像", ButtonBar.ButtonData.OK_DONE);
+        ButtonType replayAudio = new ButtonType("播放独立音频", ButtonBar.ButtonData.OTHER);
+        java.util.List<ButtonType> buttons = new java.util.ArrayList<>();
+        boolean hasVid = videoPath != null && Files.isRegularFile(videoPath);
+        boolean hasAud = audioPath != null && Files.isRegularFile(audioPath);
+        if (hasVid) {
+            buttons.add(replayVideo);
+        }
+        if (hasAud) {
+            buttons.add(replayAudio);
+        }
+        if (!buttons.isEmpty()) {
+            buttons.add(ButtonType.CLOSE);
+            alert.getButtonTypes().setAll(buttons);
+        }
+        java.util.Optional<ButtonType> chosen = alert.showAndWait();
+        if (disposing || chosen.isEmpty()) {
+            return;
+        }
+        if (replayVideo.equals(chosen.get())) {
+            openMedia(videoPath, "视频");
+        } else if (replayAudio.equals(chosen.get())) {
+            openMedia(audioPath, "音频");
+        }
+    }
+
+    private void openMedia(Path mediaPath, String label) {
+        if (mediaPath == null) {
+            showError("无法打开", "找不到已保存的" + label + "文件。");
+            return;
+        }
+        Thread playback = new Thread(() -> {
+            if (!Files.isRegularFile(mediaPath)) {
+                Platform.runLater(() -> {
+                    if (!disposing) {
+                        showError("无法打开", "找不到已保存的" + label + "文件：\n"
+                                + mediaPath.toAbsolutePath());
+                    }
+                });
+                return;
+            }
+            try {
+                MediaPlayerLauncher.open(mediaPath);
+            } catch (IOException | SecurityException e) {
+                Platform.runLater(() -> {
+                    if (!disposing) {
+                        showError("无法打开", "启动默认播放器失败：\n"
+                                + mediaPath.toAbsolutePath() + "\n\n原因：" + e.getMessage());
+                    }
+                });
+            }
+        }, "meeting-media-playback");
+        playback.setDaemon(true);
+        playback.start();
     }
 
     /**
@@ -1352,6 +1485,7 @@ public class MeetingRoomView extends BorderPane {
         this.lastVideoPath = null;
         this.lastAudioPath = null;
         this.lastTranscript = null;
+        this.lastRecordingSilent = false;
         this.summarySaveFuture = null;
         this.meetingCreateFuture = new java.util.concurrent.CompletableFuture<>();
         if (transcriptArea != null) {
@@ -1361,35 +1495,68 @@ public class MeetingRoomView extends BorderPane {
 
         // 把当前开关状态作为录制参数，不再无条件同时采集
         final boolean useCam = camOn;
-        final boolean useMic = micOn;
-        if (!useCam && !useMic) {
+        final boolean useMic = micOn && AppConfig.hasMicConfigured();
+        if (sharing && !screenShareReady) {
             startingRecording = false;
             refreshControlBarVisuals();
-            showError("无法开始录制", "请至少开启摄像头或麦克风后再开始录制。");
+            showError("屏幕共享尚未就绪", "请等待共享画面显示后再开始录制。");
+            return;
+        }
+        final boolean useScreen = sharing && screenShareReady;
+        if (!useCam && !useMic && !useScreen) {
+            startingRecording = false;
+            refreshControlBarVisuals();
+            showError("无法开始录制", "请至少开启摄像头、麦克风或屏幕共享后再开始录制。");
             return;
         }
 
-        String what = useCam && useMic ? "摄像头 + 麦克风"
-                : (useCam ? "仅摄像头" : "仅麦克风");
+        String what = (useScreen ? "屏幕共享" : "")
+                + (useCam ? (useScreen ? " + 摄像头画中画" : "摄像头") : "")
+                + (useMic ? (useScreen || useCam ? " + 麦克风" : "麦克风") : "");
+        if (micOn && !useMic) {
+            appendChat("系统", "麦克风未配置；本次录制不会有音轨，也无法自动转写。"
+                    + "请检查 ECHO_MIC_DEVICE 或使用 WSL 启动脚本自动探测 Windows 麦克风。");
+        }
         appendChat("系统", "正在启动 FFmpeg 采集（" + what + "）…");
+        // 预览是独立 FFmpeg 进程；先关闭它，避免 Windows DirectShow 等后端
+        // 不允许预览与录制同时打开同一摄像头。
+        stopCameraPreview();
 
         Thread t = new Thread(() -> {
             try {
+                stopCameraPreviewProcess();
+                if (disposing) {
+                    Platform.runLater(() -> {
+                        startingRecording = false;
+                        refreshControlBarVisuals();
+                    });
+                    return;
+                }
                 FfmpegService.RecordingSession s =
-                        ffmpegService.startRecording(meetingTitle, useCam, useMic, line -> {
+                        ffmpegService.startRecording(meetingTitle, useCam, useMic, useScreen, line -> {
                             // FFmpeg 输出节流展示，避免刷屏
                             if (line != null && !line.isBlank()
                                     && (line.contains("Error") || line.contains("error")
-                                    || line.contains("Input") || line.contains("Output"))) {
+                                    || line.contains("Input") || line.contains("Output")
+                                    || line.contains("降级") || line.contains("设备探测"))) {
                                 Platform.runLater(() -> appendChat("FFmpeg", line));
                             }
                         });
+                if (disposing) {
+                    ffmpegService.abort(s);
+                    return;
+                }
                 Platform.runLater(() -> onRecordingStarted(s));
             } catch (Exception ex) {
                 Platform.runLater(() -> {
                     startingRecording = false;
                     refreshControlBarVisuals();
-                    showRecordingFailure(ex);
+                    if (!disposing) {
+                        showRecordingFailure(ex);
+                    }
+                    if (camOn && !disposing) {
+                        startCameraPreview();
+                    }
                 });
             }
         }, "ffmpeg-start");
@@ -1398,6 +1565,13 @@ public class MeetingRoomView extends BorderPane {
     }
 
     private void onRecordingStarted(FfmpegService.RecordingSession s) {
+        if (disposing) {
+            this.startingRecording = false;
+            Thread abortThread = new Thread(() -> ffmpegService.abort(s), "ffmpeg-abort-late-start");
+            abortThread.setDaemon(true);
+            abortThread.start();
+            return;
+        }
         this.startingRecording = false;
         this.session = s;
         this.recordedSeconds = 0;
@@ -1410,10 +1584,26 @@ public class MeetingRoomView extends BorderPane {
 
         String modeText = switch (s.getMode()) {
             case CAMERA_AND_MIC -> "摄像头 + 麦克风";
+            case CAMERA_AND_MIC_SEPARATE -> "摄像头 + 麦克风";
             case MIC_ONLY -> "仅麦克风（摄像头不可用，已自动降级）";
             case CAMERA_ONLY -> "仅摄像头（麦克风不可用，已自动降级）";
+            case SCREEN_ONLY -> "仅屏幕共享";
         };
+        if (s.isScreenCaptured()) {
+            modeText = "屏幕共享" + switch (s.getMode()) {
+                case CAMERA_AND_MIC, CAMERA_AND_MIC_SEPARATE ->
+                        " + 摄像头画中画 + 麦克风";
+                case CAMERA_ONLY -> " + 摄像头画中画";
+                case MIC_ONLY -> " + 麦克风（摄像头不可用）";
+                case SCREEN_ONLY -> "";
+            };
+        }
         appendChat("系统", "录制中（" + modeText + "）");
+        if (micOn && s.getMode() != FfmpegService.CaptureMode.CAMERA_AND_MIC
+                && s.getMode() != FfmpegService.CaptureMode.CAMERA_AND_MIC_SEPARATE
+                && s.getMode() != FfmpegService.CaptureMode.MIC_ONLY) {
+            appendChat("系统", "⚠ 麦克风未能采集（已自动降级为无音轨录制），结束录制后无法生成转写纪要。");
+        }
 
         startRecordClock();
 
@@ -1497,6 +1687,7 @@ public class MeetingRoomView extends BorderPane {
             return "";
         }
 
+        FfmpegService.RecordingSession stoppedSession = session;
         String result;
         try {
             // 这里是耗时操作（等 FFmpeg 写完 MP4 moov / WAV header），
@@ -1509,13 +1700,22 @@ public class MeetingRoomView extends BorderPane {
         }
 
         // 记录产物路径，供转写与入库使用
-        final Path videoPath = lastVideoPath;
-        final Path audioPath = lastAudioPath;
+        final Path videoPath = stoppedSession != null && stoppedSession.hasVideo()
+                ? stoppedSession.getVideoPath() : null;
+        final Path audioPath = stoppedSession != null && stoppedSession.hasAudio()
+                ? stoppedSession.getAudioPath() : null;
+        lastVideoPath = videoPath;
+        lastAudioPath = audioPath;
 
         // 等待「会议记录创建」完成，拿到 id 后再 UPDATE，避免出现
         // 创建还没落库就 finishRecording 导致影响 0 行的竞态。
         final int mId = awaitMeetingId();
         this.meetingId = mId;
+
+        final FfmpegService.WavLevel audioLevel = (audioPath != null && Files.exists(audioPath))
+                ? FfmpegService.inspectWavLevel(audioPath) : null;
+        final boolean silentAudio = audioLevel != null && audioLevel.isEffectivelySilent();
+        this.lastRecordingSilent = silentAudio;
 
         // 停录彻底完成后，一次性在 FX 线程恢复全部界面状态。
         // 单次 runLater 保证「徽章 + 按钮 + 开关」原子更新，
@@ -1528,15 +1728,19 @@ public class MeetingRoomView extends BorderPane {
             recordBadge.setText("● 未录制");
             recordBadge.setStyle(recordBadgeStyle(false));
 
-            // 有音频且转写服务就绪才能转写（兼容 API 与 LOCAL 模式）
-            boolean canTranscribe = audioPath != null && Files.exists(audioPath)
+            // 有音频且非纯静音且本地模型就绪才能转写
+            boolean hasAudioFile = audioPath != null && Files.exists(audioPath)
                     && safeSize(audioPath) > 0;
+            boolean canTranscribe = hasAudioFile && !silentAudio;
             boolean serviceReady = whisperService.checkAvailability() == null;
-            if (!canTranscribe) {
-                transcribeStatus.setText("未找到本次录制的音频文件");
+            if (!hasAudioFile) {
+                transcribeStatus.setText("本次没有可用音频，未启动转写");
+                transcribeStatus.setStyle(transcribeStatusStyle("WARN"));
+            } else if (silentAudio) {
+                transcribeStatus.setText("⚠ 麦克风录制静音，已跳过转写（请检查麦克风静音）");
                 transcribeStatus.setStyle(transcribeStatusStyle("WARN"));
             } else if (!serviceReady) {
-                transcribeStatus.setText("音视频已保存，可配置 API 密钥或在会议概要查询中补转");
+                transcribeStatus.setText("本地 whisper.cpp 未就绪，可检查程序和模型文件后重试");
                 transcribeStatus.setStyle(transcribeStatusStyle("WARN"));
             } else {
                 transcribeStatus.setText(describeTranscribeStatus());
@@ -1548,12 +1752,31 @@ public class MeetingRoomView extends BorderPane {
             appendChatOnFxThread("系统", "录制已停止。\n" + recordResult);
 
             // 录制产物已保存，给出下一步引导
-            if (canTranscribe && serviceReady) {
+            if (canTranscribe && serviceReady && !disposing) {
+                String levelDesc = audioLevel != null
+                        ? String.format("（音频峰值 %.1f dB）", audioLevel.maxDb()) : "";
                 appendChatOnFxThread("系统",
-                        "已检测到转写服务就绪，可点击「📝 生成纪要」一键转写本次音频。");
+                        "视频 MP4 已嵌入音轨，独立 WAV 音频已保存" + levelDesc
+                                + "，正在自动生成会议纪要…");
+            } else if (!hasAudioFile) {
+                appendChatOnFxThread("系统",
+                        "本次录制没有生成 WAV 音频，因此未启动转写。请确认会议中的麦克风开关已开启，"
+                                + "并检查录制开始时的 FFmpeg 设备/降级日志。WSL 下请使用 ./start.sh "
+                                + "启动，以调用 Windows FFmpeg 采集麦克风。");
+            } else if (silentAudio) {
+                appendChatOnFxThread("系统",
+                        String.format("⚠ 检测到独立音频 WAV 几乎完全静音（峰值 %.1f dB），"
+                                + "已跳过自动转写以免产生误识别。请检查 Windows 麦克风权限、机身静音开关（如 Fn+F4）"
+                                + "或录入音量后再试。", audioLevel.maxDb()));
             } else if (!serviceReady) {
                 appendChatOnFxThread("系统",
-                        "音视频已保存，可在会议概要查询中配置密钥/模型后重新转写。");
+                        "音视频已保存，可在会议概要查询中安装本地 Whisper 程序和模型后重新转写。");
+            }
+            if (canTranscribe && serviceReady && !disposing) {
+                startTranscription();
+            }
+            if (camOn && !disposing) {
+                startCameraPreview();
             }
         });
 
@@ -1602,9 +1825,9 @@ public class MeetingRoomView extends BorderPane {
      * ========================================================= */
 
     /**
-     * 开始转写最近一次录制的音频。
+     * 录制文件保存后自动转写最近一次录制的音频。
      * <p>
-     * 音频可能较长，转写完全在后台线程执行；期间按钮禁用并显示进度提示。
+     * 音频可能较长，转写完全在后台线程执行；期间录制操作保持锁定并显示进度提示。
      */
     private void startTranscription() {
         if (transcribing) {
@@ -1629,11 +1852,10 @@ public class MeetingRoomView extends BorderPane {
         }
 
         transcribing = true;
-        setTranscribeBusy(true, "⏳ 转写中…");
+        refreshControlBarVisuals();
         transcriptArea.setText("正在转写 " + audio.getFileName() + " …\n\n"
                 + "音频大小：" + formatBytes(safeSize(audio)) + "\n"
-                + "转写服务：" + (AppConfig.isWhisperApi()
-                        ? AppConfig.whisperApiDisplayName() : "本地 whisper.cpp") + "\n\n"
+                + "转写服务：本地 whisper.cpp\n\n"
                 + "首次请求可能较慢，请耐心等待。");
         if (sideTabs != null) {
             sideTabs.getSelectionModel().select(2);   // 切到「纪要」页
@@ -1658,6 +1880,9 @@ public class MeetingRoomView extends BorderPane {
 
     private void onTranscriptionSuccess(WhisperService.Transcript transcript, Path audio) {
         transcribing = false;
+        if (disposing) {
+            return;
+        }
         this.lastTranscript = transcript;
 
         String markdown = transcript.toMarkdown();
@@ -1671,7 +1896,6 @@ public class MeetingRoomView extends BorderPane {
                     : " · 无时间戳"));
         transcribeStatus.setStyle(transcribeStatusStyle("READY"));
 
-        setTranscribeBusy(false, "📝 生成纪要");
         refreshControlBarVisuals();
 
         // 自动落盘：转写成功即写入 data/summaries/*.md
@@ -1681,7 +1905,7 @@ public class MeetingRoomView extends BorderPane {
         }
 
         appendChat("系统", "转写完成，共 " + transcript.getText().length()
-                + " 字。可点击「💾 导出纪要」另存或确认文件位置。");
+                + " 字，纪要已自动保存至本地与历史会议记录。");
 
         // 落库（后台）：纪要正文 + 纪要文件路径
         final int mId = meetingId;
@@ -1738,71 +1962,17 @@ public class MeetingRoomView extends BorderPane {
 
     private void onTranscriptionFailure(Exception ex) {
         transcribing = false;
-        setTranscribeBusy(false, "📝 生成纪要");
+        if (disposing) {
+            return;
+        }
+        refreshControlBarVisuals();
 
         String msg = ex.getMessage() == null ? ex.toString() : ex.getMessage();
         transcriptArea.setText("❌ 转写失败\n\n" + msg);
         transcribeStatus.setText("❌ 转写失败");
         transcribeStatus.setStyle(transcribeStatusStyle("ERROR"));
-        appendChat("系统", "转写失败：" + firstLine(msg));
-
-        Alert alert = new Alert(Alert.AlertType.ERROR);
-        alert.setTitle("转写失败");
-        alert.setHeaderText("语音转写未能完成");
-        alert.setContentText(msg);
-        alert.getDialogPane().setPrefWidth(560);
-        alert.showAndWait();
-    }
-
-    /** 转写期间锁定相关按钮，避免重复点击。 */
-    private void setTranscribeBusy(boolean busy, String text) {
-        refreshControlBarVisuals();
-        if (busy && text != null && transcribeBtn != null) {
-            transcribeBtn.setText(text);
-        }
-    }
-
-    /** 导出纪要（保存到 data/summaries 并写回数据库路径）。 */
-    private void exportTranscript() {
-        if (lastTranscript == null) {
-            showError("无法导出", "还没有转写结果，请先点击「📝 生成纪要」。");
-            return;
-        }
-
-        try {
-            Path dir = AppConfig.summaryDir();
-            Files.createDirectories(dir);
-            String safeTitle = meetingTitle.replaceAll("[\\\\/:*?\"<>|\\s]+", "_");
-            String fileName = safeTitle + "_纪要_"
-                    + java.time.LocalDateTime.now().format(
-                            java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
-                    + ".md";
-            Path out = dir.resolve(fileName);
-            Files.writeString(out, lastTranscript.toMarkdown(), java.nio.charset.StandardCharsets.UTF_8);
-
-            appendChat("系统", "纪要已导出：" + out.toAbsolutePath());
-
-            if (meetingId > 0) {
-                String rel = MeetingDao.relativize(out);
-                Thread t = new Thread(() -> {
-                    try {
-                        meetingDao.saveSummaryFile(meetingId, rel);
-                    } catch (Exception ignored) {
-                    }
-                }, "meeting-save-file");
-                t.setDaemon(true);
-                t.start();
-            }
-
-            Alert ok = new Alert(Alert.AlertType.INFORMATION);
-            ok.setTitle("导出成功");
-            ok.setHeaderText("纪要已保存为 Markdown");
-            ok.setContentText(out.toAbsolutePath().toString());
-            ok.showAndWait();
-
-        } catch (Exception e) {
-            showError("导出失败", e.getMessage());
-        }
+        appendChat("系统", "自动转写失败：" + firstLine(msg)
+                + "（可在会议概要查询中重新转写）");
     }
 
     /**
@@ -1947,7 +2117,7 @@ public class MeetingRoomView extends BorderPane {
             confirm.setContentText("结束后将返回主界面。");
         }
         confirm.showAndWait().ifPresent(bt -> {
-            if (bt == javafx.scene.control.ButtonType.OK) {
+            if (bt == javafx.scene.control.ButtonType.OK && !disposing) {
                 exitRoom();
             }
         });
@@ -1955,6 +2125,9 @@ public class MeetingRoomView extends BorderPane {
 
     /** 释放所有资源并回到主界面。 */
     private void exitRoom() {
+        if (!exitedRoom.compareAndSet(false, true)) {
+            return;
+        }
         // 先标记关闭中：阻断 stopScreenShare -> startCameraPreview 回路
         disposing = true;
         stopCountdown();
@@ -1977,7 +2150,6 @@ public class MeetingRoomView extends BorderPane {
 
         // 有录制或纪要落库未完：先提示并在后台等待收尾，再回主界面。
         setRecordingControlsBusy(true, session != null ? "⏳ 保存录制中…" : "⏳ 保存纪要中…");
-        refreshControlBarVisuals();
         Thread t = new Thread(() -> {
             if (session != null) {
                 stopRecordingInternal();
@@ -2003,81 +2175,194 @@ public class MeetingRoomView extends BorderPane {
     /**
      * 窗口意外关闭时的兜底清理（由 MainApp 调用）。
      * <p>
-     * <b>关键设计</b>：本方法通常在 <b>JavaFX 应用线程</b>上被调用
-     * （{@code stage.setOnCloseRequest} 的回调就是这个线程）。
-     * 而下面每一步都可能耗时：
-     * <ul>
-     *   <li>{@code cameraPreview.stop()} 要等 FFmpeg 退出，最多 3 秒；</li>
-     *   <li>{@code ffmpegService.stopRecording()} 要等 MP4 写完 moov，可能十几秒；</li>
-     * </ul>
-     * 如果在 FX 线程上直接执行，用户点了窗口右上角的 × 之后，
-     * 窗口会「卡住不消失」——表现就是「关不掉」。
-     * <p>
-     * 因此这里拆成两步：
+     * <b>关键设计</b>：
      * <ol>
-     *   <li>先在 FX 线程上做纯 UI 的同步停止（计时器、定时任务），这些是毫秒级的；</li>
-     *   <li>把所有耗时的子进程收尾丢到后台守护线程，<b>不等待</b>它完成。</li>
+     *   <li>在 FX 线程上做纯 UI 的同步停止（计时器、定时任务），若从非 FX 线程调用
+     *       则投递到 FX 线程而不抛出线程检查异常，避免阻断后续子进程清理；</li>
+     *   <li>把耗时的子进程收尾并发丢到后台守护线程，不阻塞调用方线程。</li>
      * </ol>
-     * 进程退出由 {@code MainApp.stop()} 里的看门狗兜底，
-     * 即使 FFmpeg 收尾没跑完，JVM 也会在 2 秒后被强制结束。
+     * 返回用于等待后台收尾完成的 Future，供 {@code MainApp} 在强制 halt 前确保子进程已退出。
      */
-    public void shutdown() {
+    public CompletableFuture<Void> shutdown() {
         // 标记进入关闭流程：阻断「停共享 → 重启预览」这条回路
         disposing = true;
+        exitedRoom.set(true);
         pendingCanvasFrame.set(null);
         pendingPipFrame.set(null);
 
-        // ---------- 1. 毫秒级的同步停止（必须在 FX 线程） ----------
-        stopCountdown();
-        if (recordClockTimeline != null) {
-            recordClockTimeline.stop();
-            recordClockTimeline = null;
+        Runnable fxCleanup = () -> {
+            try {
+                stopCountdown();
+            } catch (Exception ignored) {
+            }
+            try {
+                stopRecordClock();
+            } catch (Exception ignored) {
+            }
+            if (shareFuture != null) {
+                shareFuture.cancel(true);
+                shareFuture = null;
+            }
+            if (shareExecutor != null) {
+                shareExecutor.shutdownNow();
+                shareExecutor = null;
+            }
+            sharing = false;
+        };
+
+        if (Platform.isFxApplicationThread()) {
+            fxCleanup.run();
+        } else {
+            try {
+                Platform.runLater(fxCleanup);
+            } catch (IllegalStateException ignored) {
+                // FX 平台已关闭时忽略 UI 动画停止
+            }
+            if (shareFuture != null) {
+                shareFuture.cancel(true);
+            }
+            if (shareExecutor != null) {
+                shareExecutor.shutdownNow();
+            }
+            sharing = false;
         }
+
+        return startBackgroundShutdown();
+    }
+
+    /**
+     * 仅执行后台子进程清理（供 JVM SIGTERM/SIGINT ShutdownHook 调用，不触碰 JavaFX 控件/定时器）。
+     */
+    public CompletableFuture<Void> shutdownBackgroundOnly() {
+        disposing = true;
+        exitedRoom.set(true);
+        sharing = false;
+        pendingCanvasFrame.set(null);
+        pendingPipFrame.set(null);
         if (shareFuture != null) {
             shareFuture.cancel(true);
-            shareFuture = null;
         }
         if (shareExecutor != null) {
             shareExecutor.shutdownNow();
-            shareExecutor = null;
         }
-        sharing = false;
+        return startBackgroundShutdown();
+    }
 
-        // ---------- 2. 耗时的子进程收尾丢到后台，不阻塞 FX 线程 ----------
+    private CompletableFuture<Void> startBackgroundShutdown() {
+        if (!shutdownStarted.compareAndSet(false, true)) {
+            return shutdownFuture;
+        }
+
         final FfmpegService.RecordingSession s = this.session;
         final ScreenCapturer capturer = this.activeCapturer;
         this.session = null;
         this.activeCapturer = null;
         this.previewActive = false;
+        this.shuttingDownSession = s;
+        this.shuttingDownCapturer = capturer;
 
         Thread cleanup = new Thread(() -> {
-            // 先停抓屏与预览（释放摄像头），再停录制（写完 moov）
-            if (capturer != null) {
-                try {
-                    capturer.close();
-                } catch (Exception ignored) {
-                }
-            }
             try {
-                cameraPreview.stop();
-            } catch (Exception ignored) {
-            }
-            if (s != null) {
-                try {
-                    ffmpegService.stopRecording(s);
-                } catch (Exception e) {
+                CompletableFuture<Void> stopCapturer = CompletableFuture.runAsync(() -> {
+                    if (capturer != null) {
+                        try {
+                            capturer.close();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }, r -> startDaemonThread(r, "room-stop-capturer"));
+
+                CompletableFuture<Void> stopPreview = CompletableFuture.runAsync(() -> {
                     try {
-                        ffmpegService.abort(s);
+                        stopCameraPreviewProcess();
                     } catch (Exception ignored) {
                     }
-                }
+                }, r -> startDaemonThread(r, "room-stop-preview"));
+
+                CompletableFuture<Void> stopRec = CompletableFuture.runAsync(() -> {
+                    if (s != null) {
+                        try {
+                            ffmpegService.stopRecording(s, 3);
+                        } catch (Exception e) {
+                            try {
+                                ffmpegService.abort(s);
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    }
+                    try {
+                        ffmpegService.abortAll();
+                    } catch (Exception ignored) {
+                    }
+                }, r -> startDaemonThread(r, "room-stop-recording"));
+
+                CompletableFuture<Void> stopWhisper = CompletableFuture.runAsync(() -> {
+                    try {
+                        whisperService.abortActiveProcesses();
+                    } catch (Exception ignored) {
+                    }
+                }, r -> startDaemonThread(r, "room-stop-whisper"));
+
+                CompletableFuture.allOf(stopCapturer, stopPreview, stopRec, stopWhisper).join();
+            } finally {
+                shutdownFuture.complete(null);
             }
         }, "room-shutdown-cleanup");
         cleanup.setDaemon(true);
         cleanup.start();
+        return shutdownFuture;
+    }
+
+    /** 在 Runtime.halt 前兜底强杀仍未退出的外部进程，防止残留孤儿 FFmpeg / PowerShell。 */
+    public void forceAbortProcesses() {
+        disposing = true;
+        exitedRoom.set(true);
+        if (shareFuture != null) {
+            shareFuture.cancel(true);
+        }
+        if (shareExecutor != null) {
+            shareExecutor.shutdownNow();
+        }
+        ScreenCapturer capturer = this.activeCapturer != null
+                ? this.activeCapturer : this.shuttingDownCapturer;
+        if (capturer != null) {
+            try {
+                capturer.close();
+            } catch (Exception ignored) {
+            }
+        }
+        try {
+            cameraPreview.forceAbort();
+        } catch (Exception ignored) {
+        }
+        FfmpegService.RecordingSession s = this.session != null
+                ? this.session : this.shuttingDownSession;
+        if (s != null) {
+            try {
+                ffmpegService.abort(s);
+            } catch (Exception ignored) {
+            }
+        }
+        try {
+            ffmpegService.abortAll();
+        } catch (Exception ignored) {
+        }
+        try {
+            whisperService.abortActiveProcesses();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void startDaemonThread(Runnable r, String name) {
+        Thread t = new Thread(r, name);
+        t.setDaemon(true);
+        t.start();
     }
 
     private void showError(String title, String content) {
+        if (disposing) {
+            return;
+        }
         Alert alert = new Alert(Alert.AlertType.ERROR);
         alert.setTitle(title);
         alert.setHeaderText(null);

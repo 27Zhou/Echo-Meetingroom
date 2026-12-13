@@ -151,6 +151,12 @@
 .toolbar-btn.btn-amber:hover {
     -fx-background-color: #cc8000;
 }
+.toolbar-btn.btn-red {
+    -fx-background-color: #d64545;
+}
+.toolbar-btn.btn-red:hover {
+    -fx-background-color: #bd3030;
+}
 .toolbar-btn:disabled {
     -fx-background-color: #e1e5ef;
     -fx-text-fill: #9198ad;

@@ -68,6 +68,7 @@ public class ScreenCapturer {
 
     /** 互斥锁，保护持久化 PowerShell 进程与临时截图文件串行访问。 */
     private final Object winLock = new Object();
+    private volatile Process activeWinProcess;
     private Process psProcess;
     private BufferedWriter psIn;
     private BufferedReader psOut;
@@ -79,6 +80,11 @@ public class ScreenCapturer {
     /** 释放后台抓屏进程与临时文件（幂等，可在任意线程调用）。 */
     public void close() {
         closed = true;
+        // 先强杀可能阻塞在 readLine() 的 PowerShell 进程，立刻打断管道，避免 winLock 死锁
+        Process proc = activeWinProcess;
+        if (proc != null && proc.isAlive()) {
+            proc.destroyForcibly();
+        }
         synchronized (winLock) {
             stopWindowsWorkerLocked();
         }
@@ -133,18 +139,19 @@ public class ScreenCapturer {
     /* ==================== 后端探测 ==================== */
 
     private Backend detectBackend() {
-        // 1. 试 Robot
-        BufferedImage probe = captureByRobot();
-        if (probe != null && !isMostlyBlack(probe)) {
-            return Backend.ROBOT;
-        }
-
-        // 2. WSL 环境：试 Windows 侧抓屏
+        // 1. WSL 环境优先走 Windows 侧抓屏，避免初始化 AWT XToolkit 与 JavaFX/GDK 冲突
         if (isWslEnvironment()) {
             BufferedImage win = captureByWindows(DEFAULT_PS_MAX_EDGE);
             if (win != null && !isMostlyBlack(win)) {
                 return Backend.WINDOWS_POWERSHELL;
             }
+            return Backend.NONE;
+        }
+
+        // 2. 原生桌面环境试 Robot
+        BufferedImage probe = captureByRobot();
+        if (probe != null && !isMostlyBlack(probe)) {
+            return Backend.ROBOT;
         }
 
         // 3. 都不行
@@ -271,27 +278,47 @@ public class ScreenCapturer {
                     "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps)
                     .redirectErrorStream(true)
                     .start();
+            this.activeWinProcess = p;
 
             BufferedReader out = new BufferedReader(
                     new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));
             BufferedWriter in = new BufferedWriter(
                     new OutputStreamWriter(p.getOutputStream(), StandardCharsets.UTF_8));
 
-            String line;
-            String readyPath = null;
-            while ((line = out.readLine()) != null) {
-                if (line.startsWith("READY:")) {
-                    readyPath = line.substring("READY:".length()).trim();
-                    break;
+            final java.util.concurrent.CompletableFuture<String> readyFuture =
+                    new java.util.concurrent.CompletableFuture<>();
+            Thread readyReader = new Thread(() -> {
+                try {
+                    String line;
+                    while ((line = out.readLine()) != null) {
+                        if (line.startsWith("READY:")) {
+                            readyFuture.complete(line.substring("READY:".length()).trim());
+                            return;
+                        }
+                    }
+                    readyFuture.complete(null);
+                } catch (Exception e) {
+                    readyFuture.complete(null);
                 }
+            }, "screen-share-win-ready");
+            readyReader.setDaemon(true);
+            readyReader.start();
+
+            String readyPath = null;
+            try {
+                readyPath = readyFuture.get(8, TimeUnit.SECONDS);
+            } catch (Exception ignored) {
+                // 超时或中断，按启动失败处理
             }
-            if (readyPath == null) {
+            if (readyPath == null || closed) {
                 p.destroyForcibly();
+                this.activeWinProcess = null;
                 return false;
             }
             Path wslPath = windowsPathToWslPath(readyPath);
             if (wslPath == null) {
                 p.destroyForcibly();
+                this.activeWinProcess = null;
                 return false;
             }
             this.psProcess = p;
@@ -336,6 +363,7 @@ public class ScreenCapturer {
             }
             psProcess = null;
         }
+        activeWinProcess = null;
         if (psWslFile != null) {
             try {
                 Files.deleteIfExists(psWslFile);

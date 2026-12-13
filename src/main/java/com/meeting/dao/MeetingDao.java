@@ -113,6 +113,63 @@ public class MeetingDao {
         }
     }
 
+    /** 删除纪要正文与纪要文件关联，不删除会议记录或音视频路径。 */
+    public boolean deleteSummary(int meetingId) throws SQLException {
+        String sql = "UPDATE meetings SET summary_text = NULL, summary_file_path = NULL WHERE id = ?";
+        try (Connection conn = DbUtil.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, meetingId);
+            if (ps.executeUpdate() > 0) {
+                return true;
+            }
+            try (PreparedStatement check = conn.prepareStatement(
+                    "SELECT 1 FROM meetings WHERE id = ?")) {
+                check.setInt(1, meetingId);
+                try (ResultSet rs = check.executeQuery()) {
+                    return rs.next();
+                }
+            }
+        }
+    }
+
+    public boolean deleteMeeting(int meetingId, int userId, boolean admin) throws SQLException {
+        String sql = "DELETE FROM meetings WHERE id = ?" + (admin ? "" : " AND user_id = ?");
+        try (Connection conn = DbUtil.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, meetingId);
+            if (!admin) {
+                ps.setInt(2, userId);
+            }
+            return ps.executeUpdate() == 1;
+        }
+    }
+
+    public boolean clearVideoPath(int meetingId, String expectedPath) throws SQLException {
+        return clearExpectedPath("video_path", meetingId, expectedPath);
+    }
+
+    public boolean clearAudioPath(int meetingId, String expectedPath) throws SQLException {
+        return clearExpectedPath("audio_path", meetingId, expectedPath);
+    }
+
+    /** 仅清理失效的本地纪要文件路径关联，保留数据库中的 summary_text 正文供查询与再次导出。 */
+    public boolean clearSummaryForMissingFile(int meetingId, String expectedPath)
+            throws SQLException {
+        return clearExpectedPath("summary_file_path", meetingId, expectedPath);
+    }
+
+    private boolean clearExpectedPath(String column, int meetingId, String expectedPath)
+            throws SQLException {
+        String sql = "UPDATE meetings SET " + column + " = NULL WHERE id = ? AND "
+                + column + " = ?";
+        try (Connection conn = DbUtil.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, meetingId);
+            ps.setString(2, expectedPath);
+            return ps.executeUpdate() == 1;
+        }
+    }
+
     /**
      * 一步完成「回填路径 + 保存转写」，适合录制结束后立即转写的流程。
      */

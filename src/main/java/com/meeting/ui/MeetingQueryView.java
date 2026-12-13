@@ -4,10 +4,12 @@ import com.meeting.config.AppConfig;
 import com.meeting.dao.MeetingDao;
 import com.meeting.model.Meeting;
 import com.meeting.model.User;
+import com.meeting.service.MediaPlayerLauncher;
 import com.meeting.service.WhisperService;
 import javafx.beans.property.SimpleStringProperty;
 import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
+import javafx.application.Platform;
 import javafx.concurrent.Task;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
@@ -30,20 +32,27 @@ import javafx.scene.layout.VBox;
 import javafx.scene.text.Font;
 import javafx.scene.text.FontWeight;
 
-import java.awt.Desktop;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 会议概要查询视图。
  * <p>
  * 左侧是历史会议列表（标题 / 时间 / 时长 / 音视频 / 转写状态），
  * 右侧是选中会议的详情与纪要正文；
- * 顶部工具栏支持关键字搜索、显示全部、重新转写、导出纪要、打开文件目录。
+ * 顶部工具栏支持关键字搜索、重新转写、回看、导出/删除纪要及删除会议记录。
  * <p>
  * 所有数据库查询与转写都放在后台 {@link Task} 中执行，不阻塞 JavaFX 应用线程。
  */
@@ -66,6 +75,9 @@ public class MeetingQueryView extends BorderPane {
     private Button refreshBtn;
     private Button retranscribeBtn;
     private Button exportBtn;
+    private Button playVideoBtn;
+    private Button deleteSummaryBtn;
+    private Button deleteMeetingBtn;
     private Button openDirBtn;
     private final ProgressIndicator busy = new ProgressIndicator();
 
@@ -128,7 +140,10 @@ public class MeetingQueryView extends BorderPane {
 
         retranscribeBtn = toolbarButton("🎙 重新转写", "btn-purple", this::doRetranscribe);
         exportBtn = toolbarButton("💾 导出纪要", "btn-green", this::doExport);
-        openDirBtn = toolbarButton("📂 打开文件目录", "btn-amber", this::doOpenDirectory);
+        playVideoBtn = toolbarButton("▶ 回看录像", "btn-blue", this::doPlayVideo);
+        deleteSummaryBtn = toolbarButton("🗑 删除纪要", "btn-red", this::doDeleteSummary);
+        deleteMeetingBtn = toolbarButton("🗑 删除会议", "btn-red", this::doDeleteMeeting);
+        openDirBtn = toolbarButton("📂 打开目录", "btn-amber", this::doOpenDirectory);
 
         setDetailActionsEnabled(false);
 
@@ -142,18 +157,21 @@ public class MeetingQueryView extends BorderPane {
         HBox row1 = new HBox(8, keywordField, searchBtn, showAllBtn, refreshBtn,
                 spacer, busy, statusLabel);
         row1.setAlignment(Pos.CENTER_LEFT);
-        row1.setPadding(new Insets(0, 0, 10, 0));
+
+        HBox row2 = new HBox(8, retranscribeBtn, exportBtn, playVideoBtn,
+                deleteSummaryBtn, deleteMeetingBtn, openDirBtn);
+        row2.setAlignment(Pos.CENTER_LEFT);
 
         actionHintLabel.setStyle("-fx-text-fill: #646c82; -fx-font-size: 12px;");
-        Region row2Spacer = new Region();
-        HBox.setHgrow(row2Spacer, Priority.ALWAYS);
-
-        HBox row2 = new HBox(8, retranscribeBtn, exportBtn, openDirBtn, row2Spacer, actionHintLabel);
-        row2.setAlignment(Pos.CENTER_LEFT);
+        actionHintLabel.setMaxWidth(Double.MAX_VALUE);
+        actionHintLabel.setWrapText(true);
+        HBox hintRow = new HBox(actionHintLabel);
+        hintRow.setAlignment(Pos.CENTER_LEFT);
+        HBox.setHgrow(actionHintLabel, Priority.ALWAYS);
 
         statusLabel.setStyle("-fx-text-fill: #555d73; -fx-font-size: 12.5px;");
 
-        VBox toolbar = new VBox(0, row1, row2);
+        VBox toolbar = new VBox(8, row1, row2, hintRow);
         toolbar.setPadding(new Insets(14, 16, 14, 16));
         toolbar.setStyle("-fx-background-color: white;"
                 + "-fx-background-radius: 8;"
@@ -325,7 +343,8 @@ public class MeetingQueryView extends BorderPane {
             @Override
             protected List<Meeting> call() throws Exception {
                 // 管理员可见全部用户，普通 / VIP 仅自己
-                return meetingDao.searchByScope(userId, admin, keyword);
+                return reconcileMissingLocalPaths(
+                        meetingDao.searchByScope(userId, admin, keyword));
             }
         };
 
@@ -397,17 +416,152 @@ public class MeetingQueryView extends BorderPane {
         updateTooltip(detailVideo, m.getVideoPath());
         updateTooltip(detailAudio, m.getAudioPath());
         updateTooltip(detailSummaryFile, m.getSummaryFilePath());
+        reconcileMissingLocalFiles(m);
 
         summaryArea.setText(m.hasTranscript()
                 ? m.getSummaryText()
                 : "（本次会议尚未生成纪要）\n\n可点击上方「🎙 重新转写」基于音频/视频生成。");
 
+        Path summaryFile = toAbsolute(m.getSummaryFilePath());
+        if (isReadableSummaryFile(summaryFile) && Files.isRegularFile(summaryFile)) {
+            int meetingId = m.getId();
+            Task<String> readTask = new Task<>() {
+                @Override
+                protected String call() throws IOException {
+                    return Files.readString(summaryFile, StandardCharsets.UTF_8);
+                }
+            };
+            readTask.setOnSucceeded(e -> {
+                Meeting selected = selectedMeeting();
+                if (selected == null || selected.getId() != meetingId) {
+                    return;
+                }
+                String content = readTask.getValue();
+                selected.setSummaryText(content);
+                summaryArea.setText(content);
+                table.refresh();
+                refreshDetailButtons(selected);
+            });
+            readTask.setOnFailed(e -> {
+                Meeting selected = selectedMeeting();
+                if (selected != null && selected.getId() == meetingId) {
+                    statusLabel.setText("纪要文件读取失败");
+                    showAlert(Alert.AlertType.ERROR, "读取纪要失败",
+                            summaryFile.toAbsolutePath() + "\n\n原因："
+                                    + msg(rootCause(readTask.getException())));
+                }
+            });
+            startDaemon(readTask, "meeting-summary-read");
+        }
+
         refreshDetailButtons(m);
+    }
+
+    private record ClearedLocalPaths(boolean video, boolean audio, boolean summary) {
+    }
+
+    private void reconcileMissingLocalFiles(Meeting meeting) {
+        if (meeting.getEndTime() == null) {
+            return;
+        }
+        int meetingId = meeting.getId();
+        String videoPath = meeting.getVideoPath();
+        String audioPath = meeting.getAudioPath();
+        String summaryPath = meeting.getSummaryFilePath();
+        if (isBlank(videoPath) && isBlank(audioPath) && isBlank(summaryPath)) {
+            return;
+        }
+
+        Task<ClearedLocalPaths> task = new Task<>() {
+            @Override
+            protected ClearedLocalPaths call() throws Exception {
+                boolean videoMissing = isMissingLocalFile(videoPath)
+                        && meetingDao.clearVideoPath(meetingId, videoPath);
+                boolean audioMissing = isMissingLocalFile(audioPath)
+                        && meetingDao.clearAudioPath(meetingId, audioPath);
+                boolean summaryMissing = isMissingLocalFile(summaryPath)
+                        && meetingDao.clearSummaryForMissingFile(meetingId, summaryPath);
+                return new ClearedLocalPaths(videoMissing, audioMissing, summaryMissing);
+            }
+        };
+        task.setOnSucceeded(e -> {
+            Meeting selected = selectedMeeting();
+            if (selected == null || selected.getId() != meetingId) {
+                return;
+            }
+            ClearedLocalPaths cleared = task.getValue();
+            if (cleared.video()) {
+                selected.setVideoPath(null);
+                detailVideo.setText("（本地视频已删除，路径关联已清除）");
+                updateTooltip(detailVideo, null);
+            }
+            if (cleared.audio()) {
+                selected.setAudioPath(null);
+                detailAudio.setText("（本地音频已删除，路径关联已清除）");
+                updateTooltip(detailAudio, null);
+            }
+            if (cleared.summary()) {
+                selected.setSummaryFilePath(null);
+                detailSummaryFile.setText("（本地纪要文件不存在，路径关联已清除，数据库正文已保留）");
+                updateTooltip(detailSummaryFile, null);
+            }
+            if (cleared.video() || cleared.audio() || cleared.summary()) {
+                table.refresh();
+                refreshDetailButtons(selected);
+            }
+        });
+        task.setOnFailed(e -> {
+            Meeting selected = selectedMeeting();
+            if (selected != null && selected.getId() == meetingId) {
+                statusLabel.setText("本地文件状态同步失败");
+                showAlert(Alert.AlertType.ERROR, "同步本地文件状态失败",
+                        msg(rootCause(task.getException())));
+            }
+        });
+        startDaemon(task, "meeting-local-file-check");
+    }
+
+    private boolean isMissingLocalFile(String relativePath) {
+        if (isBlank(relativePath)) {
+            return false;
+        }
+        Path path = toAbsolute(relativePath);
+        return path == null || Files.notExists(path);
+    }
+
+    private List<Meeting> reconcileMissingLocalPaths(List<Meeting> meetings)
+            throws java.sql.SQLException {
+        for (Meeting meeting : meetings) {
+            if (meeting.getEndTime() == null) {
+                continue;
+            }
+            String video = meeting.getVideoPath();
+            if (isMissingLocalFile(video) && meetingDao.clearVideoPath(meeting.getId(), video)) {
+                meeting.setVideoPath(null);
+            }
+            String audio = meeting.getAudioPath();
+            if (isMissingLocalFile(audio) && meetingDao.clearAudioPath(meeting.getId(), audio)) {
+                meeting.setAudioPath(null);
+            }
+            String summary = meeting.getSummaryFilePath();
+            if (isMissingLocalFile(summary)
+                    && meetingDao.clearSummaryForMissingFile(meeting.getId(), summary)) {
+                meeting.setSummaryFilePath(null);
+            }
+        }
+        return meetings;
+    }
+
+    private boolean isBlank(String value) {
+        return value == null || value.isBlank();
     }
 
     private void setDetailActionsEnabled(boolean enabled) {
         retranscribeBtn.setDisable(!enabled);
         exportBtn.setDisable(!enabled);
+        playVideoBtn.setDisable(!enabled);
+        deleteSummaryBtn.setDisable(!enabled);
+        deleteMeetingBtn.setDisable(!enabled);
         openDirBtn.setDisable(!enabled);
     }
 
@@ -416,6 +570,9 @@ public class MeetingQueryView extends BorderPane {
             setDetailActionsEnabled(false);
             retranscribeBtn.setTooltip(new Tooltip("当前任务进行中，请稍候…"));
             exportBtn.setTooltip(new Tooltip("当前任务进行中，请稍候…"));
+            playVideoBtn.setTooltip(new Tooltip("当前任务进行中，请稍候…"));
+            deleteSummaryBtn.setTooltip(new Tooltip("当前任务进行中，请稍候…"));
+            deleteMeetingBtn.setTooltip(new Tooltip("当前任务进行中，请稍候…"));
             openDirBtn.setTooltip(new Tooltip("当前任务进行中，请稍候…"));
             actionHintLabel.setText("⏳ 正在处理当前操作，请稍候…");
             return;
@@ -424,16 +581,25 @@ public class MeetingQueryView extends BorderPane {
             setDetailActionsEnabled(false);
             retranscribeBtn.setTooltip(new Tooltip("请先在左侧选择一条会议记录"));
             exportBtn.setTooltip(new Tooltip("请先在左侧选择一条会议记录"));
+            playVideoBtn.setTooltip(new Tooltip("请先在左侧选择一条会议记录"));
+            deleteSummaryBtn.setTooltip(new Tooltip("请先在左侧选择一条会议记录"));
+            deleteMeetingBtn.setTooltip(new Tooltip("请先在左侧选择一条会议记录"));
             openDirBtn.setTooltip(new Tooltip("请先在左侧选择一条会议记录"));
             actionHintLabel.setText("请在左侧选择一条会议记录，高亮按钮即可操作");
             return;
         }
         boolean hasMedia = existsRelative(m.getAudioPath()) || existsRelative(m.getVideoPath());
+        boolean hasVideo = isRegularFileRelative(m.getVideoPath());
         boolean hasTranscript = m.hasTranscript();
+        boolean hasSummary = hasTranscript || m.getSummaryFilePath() != null
+                && !m.getSummaryFilePath().isBlank();
 
         retranscribeBtn.setDisable(!hasMedia);
         exportBtn.setDisable(!hasTranscript);
-        openDirBtn.setDisable(!hasMedia && !hasTranscript);
+        playVideoBtn.setDisable(!hasVideo);
+        deleteSummaryBtn.setDisable(!hasSummary);
+        deleteMeetingBtn.setDisable(false);
+        openDirBtn.setDisable(!hasMedia && !hasSummary);
 
         retranscribeBtn.setTooltip(new Tooltip(hasMedia
                 ? "基于本地音频/视频重新调用转写并覆盖纪要"
@@ -441,16 +607,23 @@ public class MeetingQueryView extends BorderPane {
         exportBtn.setTooltip(new Tooltip(hasTranscript
                 ? "将右侧纪要正文导出为 Markdown 文件到 data/summaries"
                 : "该会议尚未生成纪要文本，无法导出"));
-        openDirBtn.setTooltip(new Tooltip(hasMedia || hasTranscript
+        playVideoBtn.setTooltip(new Tooltip(hasVideo
+                ? "使用系统默认播放器回看本次会议录像"
+                : "该会议没有可回看的 MP4 文件"));
+        deleteSummaryBtn.setTooltip(new Tooltip(hasSummary
+                ? "删除该会议的纪要文件与数据库纪要内容，保留会议和音视频"
+                : "该会议尚无可删除的纪要"));
+        deleteMeetingBtn.setTooltip(new Tooltip("永久删除整条会议记录及其关联的本地录像、音频和纪要"));
+        openDirBtn.setTooltip(new Tooltip(hasMedia || hasSummary
                 ? "在文件管理器中定位该会议的文件目录"
                 : "该记录暂无关联音视频或纪要文件"));
 
-        if (hasMedia && hasTranscript) {
+        if (hasMedia && hasSummary) {
             actionHintLabel.setText("✓ 音视频与纪要均就绪 · 彩色高亮按钮均可点击");
         } else if (hasMedia) {
             actionHintLabel.setText("ℹ 已有录制文件，可点击紫色「重新转写」生成纪要（暂无纪要前导出按钮保持暗淡）");
-        } else if (hasTranscript) {
-            actionHintLabel.setText("✓ 已有会议纪要，可点击「导出纪要」（暂无音视频前转写按钮保持暗淡）");
+        } else if (hasSummary) {
+            actionHintLabel.setText("✓ 已有关联纪要，可导出或删除");
         } else {
             actionHintLabel.setText("ℹ 该记录暂无本地媒体与纪要文件，操作按钮已置灰");
         }
@@ -497,8 +670,7 @@ public class MeetingQueryView extends BorderPane {
         boolean confirm = showConfirm("重新转写",
                 "将使用以下文件重新调用语音转写服务：\n\n"
                 + source.getFileName() + "（" + formatBytes(sizeOf(source)) + "）\n"
-                + "服务：" + (AppConfig.isWhisperApi()
-                        ? AppConfig.whisperApiDisplayName() : "本地 whisper.cpp") + "\n\n"
+                + "服务：本地 whisper.cpp\n\n"
                 + "转写结果会覆盖原有纪要并写回数据库，是否继续？");
         if (!confirm) {
             return;
@@ -581,6 +753,248 @@ public class MeetingQueryView extends BorderPane {
     /* =========================================================
      *  导出 / 打开目录
      * ========================================================= */
+
+    private void doPlayVideo() {
+        Meeting m = selectedMeeting();
+        if (m == null) {
+            return;
+        }
+        Path video = toAbsolute(m.getVideoPath());
+        if (video == null) {
+            showAlert(Alert.AlertType.WARNING, "录像不存在",
+                    "找不到该会议关联的视频文件：\n" + nullTo(m.getVideoPath(), "(未记录路径)"));
+            return;
+        }
+
+        statusLabel.setText("正在启动默认播放器…");
+        Thread playback = new Thread(() -> {
+            if (!Files.isRegularFile(video)) {
+                Platform.runLater(() -> {
+                    statusLabel.setText("录像文件不存在");
+                    showAlert(Alert.AlertType.WARNING, "录像不存在",
+                            "找不到该会议关联的视频文件：\n" + video.toAbsolutePath());
+                });
+                return;
+            }
+            try {
+                MediaPlayerLauncher.open(video);
+                Platform.runLater(() -> statusLabel.setText("已启动默认播放器"));
+            } catch (IOException | SecurityException ex) {
+                Platform.runLater(() -> {
+                    statusLabel.setText("无法回看录像");
+                    showAlert(Alert.AlertType.ERROR, "无法回看",
+                            video.toAbsolutePath() + "\n\n原因：" + msg(ex));
+                });
+            }
+        }, "meeting-video-playback");
+        playback.setDaemon(true);
+        playback.start();
+    }
+
+    private void doDeleteSummary() {
+        Meeting m = selectedMeeting();
+        if (m == null || working) {
+            return;
+        }
+
+        Path summaryFile = toAbsolute(m.getSummaryFilePath());
+        Path summaryDir = AppConfig.summaryDir().toAbsolutePath().normalize();
+        if (summaryFile != null && !summaryFile.normalize().startsWith(summaryDir)) {
+            showAlert(Alert.AlertType.ERROR, "无法删除纪要",
+                    "关联文件不在纪要目录中，已阻止删除以保护其他文件：\n"
+                            + summaryFile.toAbsolutePath());
+            return;
+        }
+
+        String fileDescription = summaryFile == null
+                ? "没有关联的 Markdown 文件"
+                : summaryFile.toAbsolutePath().toString();
+        if (!showConfirm("确认删除纪要",
+                "将删除该会议的纪要文件，并清空数据库中的纪要正文和文件路径：\n\n"
+                        + fileDescription
+                        + "\n\n会议记录以及音频、视频文件会保留。此操作不可撤销，是否继续？")) {
+            return;
+        }
+
+        int meetingId = m.getId();
+        setWorking(true, "正在删除纪要…");
+        Task<Path> task = new Task<>() {
+            @Override
+            protected Path call() throws Exception {
+                if (summaryFile != null && Files.exists(summaryFile)) {
+                    if (!Files.isRegularFile(summaryFile)) {
+                        throw new IOException("纪要路径不是普通文件，已阻止删除：" + summaryFile);
+                    }
+                    Files.delete(summaryFile);
+                }
+                if (!meetingDao.deleteSummary(meetingId)) {
+                    throw new IllegalStateException("数据库中找不到该会议记录，纪要文件可能已删除。");
+                }
+                return summaryFile;
+            }
+        };
+
+        task.setOnSucceeded(e -> {
+            setWorking(false, null);
+            Path deleted = task.getValue();
+            showAlert(Alert.AlertType.INFORMATION, "删除完成",
+                    deleted == null ? "数据库中的纪要内容已清除，会议及录音文件已保留。"
+                            : "纪要文件与数据库内容已同步删除：\n\n" + deleted.toAbsolutePath()
+                                    + "\n\n会议及音视频文件已保留。");
+            reload(currentKeyword());
+        });
+
+        task.setOnFailed(e -> {
+            setWorking(false, null);
+            Throwable ex = rootCause(task.getException());
+            showAlert(Alert.AlertType.ERROR, "删除纪要失败", msg(ex));
+            reload(currentKeyword());
+        });
+
+        startDaemon(task, "meeting-summary-delete");
+    }
+
+    private void doDeleteMeeting() {
+        Meeting meeting = selectedMeeting();
+        if (meeting == null || working) {
+            return;
+        }
+
+        String title = nullTo(meeting.getTitle(), "(无标题)");
+        if (!showConfirm("确认删除会议记录",
+                "将永久删除会议「" + title + "」的数据库记录，以及关联的本地录像、音频和纪要文件。\n\n"
+                        + "此操作不可撤销，是否继续？")) {
+            return;
+        }
+
+        setWorking(true, "正在删除会议记录与文件…");
+        Task<MeetingDeletionResult> task = new Task<>() {
+            @Override
+            protected MeetingDeletionResult call() throws Exception {
+                return deleteMeetingAndFiles(meeting);
+            }
+        };
+        task.setOnSucceeded(e -> {
+            MeetingDeletionResult result = task.getValue();
+            setWorking(false, null);
+            table.getSelectionModel().clearSelection();
+            data.removeIf(row -> row.getId() == meeting.getId());
+            showDetail(null);
+            if (result.cleanupFailures().isEmpty()) {
+                showAlert(Alert.AlertType.INFORMATION, "删除完成",
+                        "会议记录及 " + result.deletedFiles() + " 个本地文件已删除。");
+            } else {
+                showAlert(Alert.AlertType.WARNING, "记录已删除，部分文件未清理",
+                        "数据库记录已删除。以下临时文件未能自动清理，请手动删除：\n\n"
+                                + String.join("\n", result.cleanupFailures()));
+            }
+            reload(currentKeyword());
+        });
+        task.setOnFailed(e -> {
+            setWorking(false, null);
+            showAlert(Alert.AlertType.ERROR, "删除会议失败",
+                    msg(task.getException()));
+        });
+        startDaemon(task, "meeting-record-delete");
+    }
+
+    private record StagedFile(Path original, Path staged) {
+    }
+
+    private record MeetingDeletionResult(int deletedFiles, List<String> cleanupFailures) {
+    }
+
+    private MeetingDeletionResult deleteMeetingAndFiles(Meeting meeting) throws Exception {
+        LinkedHashSet<Path> files = new LinkedHashSet<>();
+        addMeetingFile(files, meeting.getVideoPath(), AppConfig.videoDir(), "录像");
+        addMeetingFile(files, meeting.getAudioPath(), AppConfig.audioDir(), "音频");
+        addMeetingFile(files, meeting.getSummaryFilePath(), AppConfig.summaryDir(), "纪要");
+
+        List<StagedFile> staged = new ArrayList<>();
+        try {
+            for (Path file : files) {
+                if (!Files.exists(file, LinkOption.NOFOLLOW_LINKS)) {
+                    continue;
+                }
+                Path temp = file.resolveSibling("." + file.getFileName()
+                        + ".deleting-" + UUID.randomUUID());
+                moveForDeletion(file, temp);
+                staged.add(new StagedFile(file, temp));
+            }
+            if (!meetingDao.deleteMeeting(meeting.getId(),
+                    currentUser.getId(), currentUser.isAdmin())) {
+                throw new IOException("数据库中找不到该会议记录，或当前用户无权删除。");
+            }
+        } catch (Exception e) {
+            String rollbackFailures = restoreStagedFiles(staged);
+            if (!rollbackFailures.isEmpty()) {
+                throw new IOException("删除失败；恢复本地文件时也遇到问题：\n"
+                        + rollbackFailures + "\n原始原因：" + msg(e));
+            }
+            throw new IOException("删除失败，已恢复本地文件。原因：" + msg(e));
+        }
+
+        List<String> cleanupFailures = new ArrayList<>();
+        int deletedFiles = 0;
+        for (StagedFile file : staged) {
+            try {
+                Files.deleteIfExists(file.staged());
+                deletedFiles++;
+            } catch (IOException e) {
+                cleanupFailures.add(file.staged().toAbsolutePath() + "（" + e.getMessage() + "）");
+            }
+        }
+        return new MeetingDeletionResult(deletedFiles, List.copyOf(cleanupFailures));
+    }
+
+    private void addMeetingFile(LinkedHashSet<Path> files, String storedPath,
+                                Path expectedDirectory, String description) throws IOException {
+        Path file = toAbsolute(storedPath);
+        if (file == null) {
+            return;
+        }
+        Path base = expectedDirectory.toAbsolutePath().normalize();
+        Path normalized = file.toAbsolutePath().normalize();
+        if (!normalized.startsWith(base)) {
+            throw new IOException("安全保护：拒绝删除不在应用 " + description + " 目录中的文件：\n"
+                    + normalized);
+        }
+        if (Files.isSymbolicLink(normalized)) {
+            throw new IOException("安全保护：拒绝删除符号链接：" + normalized);
+        }
+        if (Files.exists(normalized, LinkOption.NOFOLLOW_LINKS)) {
+            if (!Files.isRegularFile(normalized, LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("安全保护：关联路径不是普通文件：" + normalized);
+            }
+            Path realBase = Files.exists(base) ? base.toRealPath() : base;
+            if (!normalized.toRealPath().startsWith(realBase)) {
+                throw new IOException("安全保护：文件实际位置超出应用目录：" + normalized);
+            }
+            files.add(normalized);
+        }
+    }
+
+    private void moveForDeletion(Path source, Path target) throws IOException {
+        try {
+            Files.move(source, target, StandardCopyOption.ATOMIC_MOVE);
+        } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+            Files.move(source, target);
+        }
+    }
+
+    private String restoreStagedFiles(List<StagedFile> staged) {
+        List<String> failures = new ArrayList<>();
+        for (int i = staged.size() - 1; i >= 0; i--) {
+            StagedFile file = staged.get(i);
+            try {
+                moveForDeletion(file.staged(), file.original());
+            } catch (IOException e) {
+                failures.add(file.staged().toAbsolutePath() + " → "
+                        + file.original().toAbsolutePath() + "（" + e.getMessage() + "）");
+            }
+        }
+        return String.join("\n", failures);
+    }
 
     private void doExport() {
         Meeting m = selectedMeeting();
@@ -702,53 +1116,32 @@ public class MeetingQueryView extends BorderPane {
     }
 
     /**
-     * 跨平台尝试用桌面打开目录。**只允许在后台线程调用。**
+     * 跨平台尝试打开目录。**只允许在后台线程调用。**
      * <p>
-     * 关键教训：{@link Desktop#open} 在 Linux 下会调用 X11 的
-     * {@code gnome_url_show} 原生方法，无 GUI 环境（WSL / 无桌面发行版）时
-     * 该调用会<b>永久阻塞</b>。如果放在 JavaFX 应用线程上，
-     * 整个事件循环会被钉死——窗口无法重绘、无法响应点击，
-     * 连右上角关闭按钮都不再响应，表现为「软件关不上」。
+     * 关键教训：{@code java.awt.Desktop.open()} 在 Linux 下会调用 X11 的
+     * {@code gnome_url_show} 原生方法并持有 {@code SunToolkit.awtLock}，
+     * 在无完整 GNOME 桌面环境的 Linux/WSL 下会<b>永久阻塞</b>并导致 JVM
+     * 关闭钩子 {@code XToolkit-Shutdown-Thread} 死锁（界面卡死且进程关不掉）。
      * <p>
-     * 因此这里的策略是：
-     * <ol>
-     *   <li>Linux 上完全不碰 {@link Desktop}，直接走 WSL 的 explorer.exe；</li>
-     *   <li>所有外部进程都用带超时的方式等待，超时即放弃并返回 false。</li>
-     * </ol>
+     * 因此所有平台一律通过非阻塞子进程（{@code explorer.exe} / {@code xdg-open} / {@code open}）
+     * 启动文件管理器，完全不碰 {@code java.awt.Desktop}。
      */
     private boolean tryOpenDirectory(Path dir) {
-        String os = System.getProperty("os.name", "").toLowerCase();
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        String abs = dir.toAbsolutePath().normalize().toString();
 
-        // 1) WSL / Linux：优先用 Windows 资源管理器（interop），避免 Desktop 阻塞
         if (os.contains("linux")) {
-            String winPath = toWindowsPath(dir);
-            if (winPath != null && runWithTimeout("explorer.exe", winPath)) {
-                return true;
+            if (isWsl()) {
+                String winPath = AppConfig.wslPathToWindows(dir);
+                return winPath != null && launchDetached(true, "explorer.exe", winPath);
             }
-            // Linux 原生桌面（有 X11/Wayland 且非 WSL）：仍给 Desktop 一次机会，
-            // 但必须放在这个后台线程里，并依赖上层的超时保护。
-            if (!isWsl()) {
-                return tryDesktopOpen(dir);
-            }
-            return false;
+            return launchDetached(false, "xdg-open", abs);
         }
-
-        // 2) Windows / macOS：Desktop 是安全的
-        return tryDesktopOpen(dir);
-    }
-
-    /** 用 {@link Desktop#open} 打开，异常一律吞掉（调用方已在后台线程）。 */
-    private boolean tryDesktopOpen(Path dir) {
-        try {
-            if (Desktop.isDesktopSupported()) {
-                Desktop desktop = Desktop.getDesktop();
-                if (desktop.isSupported(Desktop.Action.OPEN)) {
-                    desktop.open(dir.toFile());
-                    return true;
-                }
-            }
-        } catch (Throwable ignored) {
-            // 忽略，交给调用方回退到「只展示路径」
+        if (os.contains("mac")) {
+            return launchDetached(false, "open", abs);
+        }
+        if (os.contains("win")) {
+            return launchDetached(true, "explorer.exe", abs);
         }
         return false;
     }
@@ -757,7 +1150,7 @@ public class MeetingQueryView extends BorderPane {
     private boolean isWsl() {
         try {
             String release = Files.readString(Path.of("/proc/sys/kernel/osrelease"),
-                    StandardCharsets.UTF_8).toLowerCase();
+                    StandardCharsets.UTF_8).toLowerCase(Locale.ROOT);
             return release.contains("microsoft") || release.contains("wsl");
         } catch (Exception e) {
             return false;
@@ -765,48 +1158,25 @@ public class MeetingQueryView extends BorderPane {
     }
 
     /**
-     * 启动外部进程并最多等 3 秒；超时则强杀并返回 false。
-     * 避免 explorer.exe 之类偶尔也不返回的情况再次拖死线程。
+     * 以脱离标准输入输出流的方式拉起文件管理器，避免管道阻塞或杀死已打开的窗口。
      */
-    private boolean runWithTimeout(String... command) {
-        Process p = null;
+    private boolean launchDetached(boolean allowNonZeroExit, String... command) {
         try {
-            p = new ProcessBuilder(command).start();
-            if (p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)) {
-                return true;
+            Process p = new ProcessBuilder(command)
+                    .redirectInput(AppConfig.nullInput())
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+                    .start();
+            if (p.waitFor(400, TimeUnit.MILLISECONDS)) {
+                return allowNonZeroExit || p.exitValue() == 0;
             }
-            p.destroyForcibly();
-            return true;   // 进程已成功拉起，只是没在超时内退出，视为打开成功
+            // 仍在运行说明文件管理器已异步拉起，不能 destroyForcibly
+            return true;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            if (p != null) {
-                p.destroyForcibly();
-            }
             return false;
         } catch (Exception e) {
-            if (p != null) {
-                p.destroyForcibly();
-            }
             return false;
-        }
-    }
-
-    /** WSL 路径转 Windows 路径（\\wsl.localhost\Ubuntu\home\...），带超时。 */
-    private String toWindowsPath(Path dir) {
-        try {
-            Process p = new ProcessBuilder("wslpath", "-w", dir.toAbsolutePath().toString())
-                    .redirectErrorStream(true).start();
-            String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
-            if (!p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)) {
-                p.destroyForcibly();
-                return null;
-            }
-            return out.isEmpty() ? null : out;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return null;
-        } catch (Exception e) {
-            return null;
         }
     }
 
@@ -871,7 +1241,10 @@ public class MeetingQueryView extends BorderPane {
         if (abs != null && Files.exists(abs)) {
             return relative + "　(" + formatBytes(sizeOf(abs)) + ")";
         }
-        return relative + "　（文件不存在）";
+        if (abs != null && Files.notExists(abs)) {
+            return relative + "　（文件不存在）";
+        }
+        return relative + "　（无法确认文件状态）";
     }
 
     private Path toAbsolute(String relative) {
@@ -889,9 +1262,26 @@ public class MeetingQueryView extends BorderPane {
         }
     }
 
+    private boolean isReadableSummaryFile(Path file) {
+        if (file == null || Files.isSymbolicLink(file)) {
+            return false;
+        }
+        Path summaryDir = AppConfig.summaryDir().toAbsolutePath().normalize();
+        if (!file.toAbsolutePath().normalize().startsWith(summaryDir)) {
+            return false;
+        }
+        String name = file.getFileName().toString().toLowerCase(java.util.Locale.ROOT);
+        return name.endsWith(".md") || name.endsWith(".txt");
+    }
+
     private boolean existsRelative(String relative) {
         Path p = toAbsolute(relative);
         return p != null && Files.exists(p);
+    }
+
+    private boolean isRegularFileRelative(String relative) {
+        Path p = toAbsolute(relative);
+        return p != null && Files.isRegularFile(p);
     }
 
     private long sizeOf(Path p) {
@@ -931,7 +1321,16 @@ public class MeetingQueryView extends BorderPane {
         return t.getMessage() == null ? t.toString() : t.getMessage();
     }
 
+    private boolean isHostWindowClosed() {
+        return getScene() != null
+                && getScene().getWindow() != null
+                && !getScene().getWindow().isShowing();
+    }
+
     private void showAlert(Alert.AlertType type, String title, String content) {
+        if (isHostWindowClosed()) {
+            return;
+        }
         Alert a = new Alert(type);
         a.setTitle(title);
         a.setHeaderText(null);
@@ -941,6 +1340,9 @@ public class MeetingQueryView extends BorderPane {
     }
 
     private boolean showConfirm(String title, String content) {
+        if (isHostWindowClosed()) {
+            return false;
+        }
         Alert a = new Alert(Alert.AlertType.CONFIRMATION);
         a.setTitle(title);
         a.setHeaderText(null);

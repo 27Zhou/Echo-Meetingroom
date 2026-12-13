@@ -17,11 +17,11 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 /**
- * FFmpeg 音视频采集服务（本机摄像头 + 麦克风）。
+ * FFmpeg 音视频采集服务（本机桌面/摄像头 + 麦克风）。
  * <p>
  * 设计要点：
  * <ul>
- *   <li><b>一次进程同时产出两个文件</b>：通过 {@code -map} 把摄像头流写入 MP4，
+ *   <li><b>一次进程同时产出两个文件</b>：通过 {@code -map} 把视频流写入 MP4，
  *       把麦克风流写入 16 kHz 单声道 WAV，避免两次启动 FFmpeg 造成音画不同步。</li>
  *   <li><b>优雅停止</b>：向 ffmpeg 的 stdin 写入 {@code q}，FFmpeg 会正常结束封装，
  *       让 MP4 的 moov atom 与 WAV 的头部完整写出；超时才 {@code destroyForcibly()}。</li>
@@ -55,10 +55,14 @@ public class FfmpegService {
     public enum CaptureMode {
         /** 摄像头 + 麦克风（最佳） */
         CAMERA_AND_MIC,
+        /** 摄像头 + 麦克风（Windows 分开打开 DirectShow 输入时使用） */
+        CAMERA_AND_MIC_SEPARATE,
         /** 仅麦克风（无摄像头时降级） */
         MIC_ONLY,
         /** 仅摄像头（无麦克风时降级） */
-        CAMERA_ONLY
+        CAMERA_ONLY,
+        /** 仅屏幕共享 */
+        SCREEN_ONLY
     }
 
     /** 一次录制会话的句柄。 */
@@ -67,16 +71,21 @@ public class FfmpegService {
         private final Path videoPath;
         private final Path audioPath;
         private final CaptureMode mode;
+        private final boolean screenCaptured;
         private final Process process;
         private final List<String> command;
         private final LocalDateTime startedAt;
+        private final java.util.concurrent.atomic.AtomicBoolean stopRequested =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
 
         RecordingSession(String meetingTitle, Path videoPath, Path audioPath,
-                         CaptureMode mode, Process process, List<String> command) {
+                         CaptureMode mode, boolean screenCaptured,
+                         Process process, List<String> command) {
             this.meetingTitle = meetingTitle;
             this.videoPath = videoPath;
             this.audioPath = audioPath;
             this.mode = mode;
+            this.screenCaptured = screenCaptured;
             this.process = process;
             this.command = command;
             this.startedAt = LocalDateTime.now();
@@ -98,6 +107,10 @@ public class FfmpegService {
             return mode;
         }
 
+        public boolean isScreenCaptured() {
+            return screenCaptured;
+        }
+
         public LocalDateTime getStartedAt() {
             return startedAt;
         }
@@ -113,12 +126,12 @@ public class FfmpegService {
 
         /** 视频文件是否真的产生了内容（超过文件头即视为有数据）。 */
         public boolean hasVideo() {
-            return mode != CaptureMode.MIC_ONLY && sizeOf(videoPath) > 1024;
+            return (screenCaptured || capturesCamera(mode)) && sizeOf(videoPath) > 1024;
         }
 
         /** 音频文件是否真的产生了内容。 */
         public boolean hasAudio() {
-            return mode != CaptureMode.CAMERA_ONLY && sizeOf(audioPath) > 1024;
+            return capturesMicrophone(mode) && sizeOf(audioPath) > 1024;
         }
 
         public String summary() {
@@ -152,9 +165,12 @@ public class FfmpegService {
      * @return true 表示可执行
      */
     public boolean isFfmpegAvailable() {
+        Process p = null;
         try {
-            Process p = new ProcessBuilder(AppConfig.ffmpegPath(), "-version")
-                    .redirectErrorStream(true)
+            p = new ProcessBuilder(AppConfig.ffmpegPath(), "-version")
+                    .redirectInput(AppConfig.nullInput())
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .redirectError(ProcessBuilder.Redirect.DISCARD)
                     .start();
             boolean finished = p.waitFor(5, TimeUnit.SECONDS);
             if (!finished) {
@@ -165,6 +181,9 @@ public class FfmpegService {
         } catch (IOException | InterruptedException e) {
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
+            }
+            if (p != null && p.isAlive()) {
+                p.destroyForcibly();
             }
             return false;
         }
@@ -199,23 +218,11 @@ public class FfmpegService {
             cmd.add(AppConfig.cameraDevice());
         }
 
-        StringBuilder out = new StringBuilder();
         try {
-            Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
-            try (BufferedReader r = new BufferedReader(
-                    new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = r.readLine()) != null) {
-                    out.append(line).append('\n');
-                }
-            }
-            p.waitFor(10, TimeUnit.SECONDS);
+            return readCommandOutput(cmd, 10, "ffmpeg-list-devices");
         } catch (IOException e) {
-            out.append("执行失败：").append(e.getMessage());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+            return "执行失败：" + e.getMessage() + "\n";
         }
-        return out.toString();
     }
 
     /* ==================== 录制 ==================== */
@@ -231,7 +238,7 @@ public class FfmpegService {
     public RecordingSession startRecording(String meetingTitle, Consumer<String> logSink)
             throws IOException {
         return startRecording(meetingTitle, AppConfig.hasCameraConfigured(),
-                AppConfig.hasMicConfigured(), logSink);
+                AppConfig.hasMicConfigured(), false, logSink);
     }
 
     /**
@@ -255,8 +262,24 @@ public class FfmpegService {
     public RecordingSession startRecording(String meetingTitle, boolean enableCamera,
                                            boolean enableMic, Consumer<String> logSink)
             throws IOException {
-        if (!enableCamera && !enableMic) {
+        return startRecording(meetingTitle, enableCamera, enableMic, false, logSink);
+    }
+
+    /**
+     * 开始录制，可选将正在共享的桌面作为主画面，摄像头作为画中画。
+     */
+    public RecordingSession startRecording(String meetingTitle, boolean enableCamera,
+                                           boolean enableMic, boolean includeScreenShare,
+                                           Consumer<String> logSink) throws IOException {
+        if (!enableCamera && !enableMic && !includeScreenShare) {
             throw new IOException("请至少开启摄像头或麦克风后再开始录制。");
+        }
+        if (includeScreenShare && AppConfig.isMac()) {
+            throw new IOException("当前 macOS FFmpeg 配置未实现桌面采集；请关闭屏幕共享后录制摄像头/麦克风。");
+        }
+        if (includeScreenShare && !AppConfig.isWindowsFfmpeg()
+                && (System.getenv("DISPLAY") == null || System.getenv("DISPLAY").isBlank())) {
+            throw new IOException("无法录制共享桌面：未检测到 X11 DISPLAY。请在 X11 桌面环境中运行，或关闭屏幕共享后录制。");
         }
         if (!isFfmpegAvailable()) {
             throw new IOException("未找到可用的 FFmpeg（路径：" + AppConfig.ffmpegPath() + "）\n"
@@ -270,38 +293,29 @@ public class FfmpegService {
         }
 
         // 候选模式按用户开关收敛
-        java.util.List<CaptureMode> order = new ArrayList<>();
-        if (enableCamera && enableMic) {
-            order.add(CaptureMode.CAMERA_AND_MIC);
-            // 双子模式失败时按单路降级，尽量让用户录到东西
-            order.add(CaptureMode.CAMERA_ONLY);
-            order.add(CaptureMode.MIC_ONLY);
-        } else if (enableCamera) {
-            order.add(CaptureMode.CAMERA_ONLY);
-        } else {
-            order.add(CaptureMode.MIC_ONLY);
-        }
+        List<CaptureMode> order = buildCandidateOrder(enableCamera, enableMic, includeScreenShare);
 
-        IOException lastError = null;
-        for (CaptureMode mode : order) {
-            Path videoFile = buildOutputPath(AppConfig.videoDir(), meetingTitle, ".mp4");
-            Path audioFile = buildOutputPath(AppConfig.audioDir(), meetingTitle, ".wav");
-            try {
-                return tryStart(mode, meetingTitle, videoFile, audioFile, logSink);
-            } catch (IOException e) {
-                lastError = e;
-                log(logSink, "[降级] " + mode + " 失败：" + firstLine(e.getMessage()));
-                // 若失败原因是设备名不匹配，再自动探测一次后重试该模式
-                if (isDeviceNameMismatch(e) && autoDetectDeviceNames(logSink)) {
-                    try {
-                        return tryStart(mode, meetingTitle,
-                                buildOutputPath(AppConfig.videoDir(), meetingTitle, ".mp4"),
-                                buildOutputPath(AppConfig.audioDir(), meetingTitle, ".wav"),
-                                logSink);
-                    } catch (IOException retryError) {
-                        lastError = retryError;
-                    }
-                }
+        RecordingAttemptResult primaryAttempt = tryStartCandidates(
+                order, meetingTitle, includeScreenShare, logSink);
+        if (primaryAttempt.session != null) {
+            return primaryAttempt.session;
+        }
+        IOException lastError = primaryAttempt.lastError;
+
+        // 屏幕共享采集（如 Windows gdigrab error 5 / Linux x11grab 失败）时，
+        // 降级去掉屏幕共享再重试摄像头/麦克风，避免整场录制一起失败。
+        if (includeScreenShare && (enableCamera || enableMic)) {
+            log(logSink, "[降级] 桌面屏幕采集启动失败（"
+                    + (lastError == null ? "未知错误" : firstLine(lastError.getMessage()))
+                    + "），将放弃桌面画面并降级为仅录制摄像头/麦克风…");
+            List<CaptureMode> fallbackOrder = buildCandidateOrder(enableCamera, enableMic, false);
+            RecordingAttemptResult fallbackAttempt = tryStartCandidates(
+                    fallbackOrder, meetingTitle, false, logSink);
+            if (fallbackAttempt.session != null) {
+                return fallbackAttempt.session;
+            }
+            if (fallbackAttempt.lastError != null) {
+                lastError = fallbackAttempt.lastError;
             }
         }
 
@@ -315,9 +329,95 @@ public class FfmpegService {
                 + "  摄像头 = " + AppConfig.cameraDevice() + "\n"
                 + "  麦克风 = " + (AppConfig.micDevice().isBlank()
                         ? "<未启用>" : AppConfig.micDevice());
+        if (includeScreenShare) {
+            deviceHint += "\n\n屏幕采集还要求 FFmpeg 支持桌面输入：Windows 使用 gdigrab，"
+                    + "Linux 使用 X11 x11grab。";
+        }
         throw new IOException("录制启动失败。\n"
                 + (lastError == null ? "" : firstLine(lastError.getMessage()))
                 + deviceHint);
+    }
+
+    /**
+     * Linux 桌面优先经 PulseAudio/PipeWire 采集，避免直接独占 ALSA 硬件设备；
+     * 若 FFmpeg 或音频服务不支持 pulse，则回退到原有 ALSA 输入。
+     */
+    private List<String> audioInputFormats(CaptureMode mode) {
+        String fallback = AppConfig.audioInputFormat();
+        boolean hasAudio = capturesMicrophone(mode);
+        boolean usesDefaultMic = System.getenv("ECHO_MIC_DEVICE") == null
+                || "default".equalsIgnoreCase(AppConfig.micDevice().trim());
+        if (hasAudio && !AppConfig.isWindowsFfmpeg() && !AppConfig.isMac()
+                && usesDefaultMic) {
+            return List.of("pulse", fallback);
+        }
+        return List.of(fallback);
+    }
+
+    private List<CaptureMode> buildCandidateOrder(boolean enableCamera, boolean enableMic,
+                                                  boolean includeScreenShare) {
+        List<CaptureMode> order = new ArrayList<>();
+        if (enableCamera && enableMic) {
+            order.add(CaptureMode.CAMERA_AND_MIC);
+            if (AppConfig.isWindowsFfmpeg()) {
+                order.add(CaptureMode.CAMERA_AND_MIC_SEPARATE);
+            }
+            // 屏幕共享时优先保留麦克风，避免无声录像无法生成转写。
+            if (includeScreenShare) {
+                order.add(CaptureMode.MIC_ONLY);
+                order.add(CaptureMode.CAMERA_ONLY);
+            } else {
+                order.add(CaptureMode.CAMERA_ONLY);
+                order.add(CaptureMode.MIC_ONLY);
+            }
+        } else if (enableCamera) {
+            order.add(CaptureMode.CAMERA_ONLY);
+        } else if (enableMic) {
+            order.add(CaptureMode.MIC_ONLY);
+        } else {
+            order.add(CaptureMode.SCREEN_ONLY);
+        }
+        if (includeScreenShare && !order.contains(CaptureMode.SCREEN_ONLY)) {
+            order.add(CaptureMode.SCREEN_ONLY);
+        }
+        return order;
+    }
+
+    private record RecordingAttemptResult(RecordingSession session, IOException lastError) {
+    }
+
+    private RecordingAttemptResult tryStartCandidates(List<CaptureMode> order, String meetingTitle,
+                                                        boolean includeScreenShare,
+                                                        Consumer<String> logSink) throws IOException {
+        IOException lastError = null;
+        for (CaptureMode mode : order) {
+            for (String audioFormat : audioInputFormats(mode)) {
+                Path videoFile = buildOutputPath(AppConfig.videoDir(), meetingTitle, ".mp4");
+                Path audioFile = buildOutputPath(AppConfig.audioDir(), meetingTitle, ".wav");
+                try {
+                    RecordingSession started = tryStart(mode, meetingTitle, videoFile, audioFile,
+                            audioFormat, includeScreenShare, logSink);
+                    return new RecordingAttemptResult(started, null);
+                } catch (IOException e) {
+                    lastError = e;
+                    log(logSink, "[降级] " + mode + " / " + audioFormat + " 失败："
+                            + firstLine(e.getMessage()));
+                    // 若失败原因是设备名不匹配，再自动探测一次后重试该模式
+                    if (isDeviceNameMismatch(e) && autoDetectDeviceNames(logSink)) {
+                        try {
+                            RecordingSession retried = tryStart(mode, meetingTitle,
+                                    buildOutputPath(AppConfig.videoDir(), meetingTitle, ".mp4"),
+                                    buildOutputPath(AppConfig.audioDir(), meetingTitle, ".wav"),
+                                    audioFormat, includeScreenShare, logSink);
+                            return new RecordingAttemptResult(retried, null);
+                        } catch (IOException retryError) {
+                            lastError = retryError;
+                        }
+                    }
+                }
+            }
+        }
+        return new RecordingAttemptResult(null, lastError);
     }
 
     /* ---------- 设备名自动探测 ---------- */
@@ -382,11 +482,31 @@ public class FfmpegService {
         java.util.regex.Matcher m = java.util.regex.Pattern
                 .compile("\"([^\"]+)\"\\s*\\(" + kind + "\\)")
                 .matcher(output);
-        if (m.find()) {
+        String firstUsable = null;
+        while (m.find()) {
             String name = m.group(1).trim();
-            return name.isEmpty() ? null : name;
+            if (name.isEmpty()) {
+                continue;
+            }
+            if (firstUsable == null) {
+                firstUsable = name;
+            }
+            if ("audio".equals(kind) && isLikelyMicrophone(name)) {
+                return name;
+            }
         }
-        return null;
+        return firstUsable;
+    }
+
+    private boolean isLikelyMicrophone(String name) {
+        String lower = name.toLowerCase(java.util.Locale.ROOT);
+        if (lower.contains("stereo mix") || lower.contains("立体声混音")
+                || lower.contains("loopback") || lower.contains("monitor")
+                || lower.contains("speaker") || lower.contains("扬声器")) {
+            return false;
+        }
+        return lower.contains("microphone") || lower.contains("麦克风")
+                || lower.matches(".*\\bmic\\b.*");
     }
 
     /** 判断异常是否由「设备名不匹配」引起。 */
@@ -427,9 +547,11 @@ public class FfmpegService {
      * </ol>
      */
     private RecordingSession tryStart(CaptureMode mode, String title,
-                                      Path videoFile, Path audioFile,
+                                      Path videoFile, Path audioFile, String audioFormat,
+                                      boolean includeScreenShare,
                                       Consumer<String> logSink) throws IOException {
-        List<String> cmd = buildCommand(mode, videoFile, audioFile);
+        List<String> cmd = buildCommand(mode, videoFile, audioFile, audioFormat,
+                includeScreenShare);
         log(logSink, "[FFmpeg] " + String.join(" ", cmd));
 
         // 清掉可能的残留文件，避免误判为"已有数据"
@@ -463,8 +585,9 @@ public class FfmpegService {
         reader.setDaemon(true);
         reader.start();
 
-        boolean withVideo = mode != CaptureMode.MIC_ONLY;
-        boolean withAudio = mode != CaptureMode.CAMERA_ONLY;
+        boolean withCamera = capturesCamera(mode);
+        boolean withAudio = capturesMicrophone(mode);
+        boolean withVideo = withCamera || includeScreenShare;
 
         long deadline = System.currentTimeMillis() + STARTUP_TIMEOUT_MS;
         while (System.currentTimeMillis() < deadline) {
@@ -492,7 +615,8 @@ public class FfmpegService {
                     ? (videoGrowing && audioGrowing)
                     : (videoGrowing || audioGrowing);
             if (ready) {
-                return new RecordingSession(title, videoFile, audioFile, mode, process, cmd);
+                return new RecordingSession(title, videoFile, audioFile, mode,
+                        includeScreenShare, process, cmd);
             }
             try {
                 Thread.sleep(120);
@@ -520,11 +644,18 @@ public class FfmpegService {
         String l = line.toLowerCase();
         return l.contains("error opening input")
                 || l.contains("could not find audio only device")
+                || l.contains("could not find video device")
                 || l.contains("could not enumerate audio")
                 || l.contains("could not renderstream")
+                || l.contains("could not run graph")
+                || l.contains("could not open audio")
+                || l.contains("could not open video")
+                || l.contains("could not set audio options")
+                || l.contains("could not set video options")
                 || l.contains("cannot open video device")
                 || l.contains("no such device")
                 || l.contains("device or resource busy")
+                || l.contains("already in use")
                 || l.contains("invalid argument");
     }
 
@@ -554,12 +685,14 @@ public class FfmpegService {
      * <p>
      * 同时输出 MP4 与 WAV 的关键在于两个输出文件各自的 {@code -map}：
      * <pre>
-     *   ffmpeg -f dshow -i video="cam" -f dshow -i audio="mic" \
+     *   ffmpeg -f dshow -i video="cam":audio="mic" \
      *          -map 0:v -c:v libx264 -preset ultrafast -pix_fmt yuv420p -f mp4 out.mp4 \
-     *          -map 1:a -c:a pcm_s16le -ar 16000 -ac 1 -f wav out.wav
+     *          -map 0:a -c:a pcm_s16le -ar 16000 -ac 1 -f wav out.wav
      * </pre>
      */
-    private List<String> buildCommand(CaptureMode mode, Path videoFile, Path audioFile) {
+    private List<String> buildCommand(CaptureMode mode, Path videoFile, Path audioFile,
+                                      String audioFormat, boolean includeScreenShare)
+            throws IOException {
         List<String> cmd = new ArrayList<>();
         cmd.add(AppConfig.ffmpegPath());
         cmd.add("-hide_banner");
@@ -567,66 +700,105 @@ public class FfmpegService {
         cmd.add("warning");
         cmd.add("-y"); // 覆盖同名文件
 
-        boolean withVideo = mode != CaptureMode.MIC_ONLY;
-        boolean withAudio = mode != CaptureMode.CAMERA_ONLY;
+        boolean withCamera = capturesCamera(mode);
+        boolean withAudio = capturesMicrophone(mode);
+        boolean withVideo = withCamera || includeScreenShare;
+        String cam = withCamera ? effectiveCameraDevice() : "";
+        String mic = withAudio ? effectiveMicDevice() : "";
+        boolean combinedWindowsAv = mode == CaptureMode.CAMERA_AND_MIC
+                && withCamera && withAudio && AppConfig.isWindowsFfmpeg()
+                && !cam.startsWith("lavfi:") && !mic.startsWith("lavfi:");
+        int nextInputIndex = 0;
+        int cameraInputIndex = -1;
+        int audioInputIndex = -1;
+        int screenInputIndex = -1;
 
-        // ---------- 输入 0：摄像头 ----------
-        if (withVideo) {
-            String cam = effectiveCameraDevice();
-            if (cam.startsWith("lavfi:")) {
-                // 测试/无硬件环境：ECHO_CAMERA_DEVICE=lavfi:testsrc=... 直接用虚拟源
-                cmd.add("-f");
-                cmd.add("lavfi");
-                cmd.add("-i");
-                cmd.add(cam.substring("lavfi:".length()));
-            } else {
-                cmd.add("-f");
-                cmd.add(AppConfig.videoInputFormat());
-                if (AppConfig.isWindowsFfmpeg()) {
+        // ---------- 输入：Windows 将摄像头与麦克风放进同一 DirectShow graph ----------
+        // 独立打开同一套 DirectShow 设备图可能导致其中一路报“设备被占用”。
+        if (combinedWindowsAv) {
+            cmd.add("-f");
+            cmd.add("dshow");
+            cmd.add("-audio_buffer_size");
+            cmd.add("50");
+            cmd.add("-i");
+            cmd.add("video=" + cam + ":audio=" + mic);
+            cameraInputIndex = nextInputIndex;
+            audioInputIndex = nextInputIndex++;
+        } else {
+            // 分开采集时先打开麦克风，避免摄像头驱动占用 DirectShow 资源后
+            // 麦克风无法启动；输入索引记录下来供下方分别映射到 MP4/WAV。
+            if (withAudio) {
+                audioInputIndex = nextInputIndex;
+                addAudioInput(cmd, mic, audioFormat);
+                nextInputIndex++;
+            }
+            if (withCamera) {
+                if (cam.startsWith("lavfi:")) {
+                    // 测试/无硬件环境：ECHO_CAMERA_DEVICE=lavfi:testsrc=... 直接用虚拟源
+                    cmd.add("-f");
+                    cmd.add("lavfi");
                     cmd.add("-i");
-                    cmd.add("video=" + cam);
-                } else if (AppConfig.isMac()) {
-                    cmd.add("-framerate");
-                    cmd.add("30");
-                    cmd.add("-i");
-                    cmd.add(cam);
+                    cmd.add(cam.substring("lavfi:".length()));
                 } else {
-                    cmd.add("-i");
-                    cmd.add(cam);
+                    cmd.add("-f");
+                    cmd.add(AppConfig.videoInputFormat());
+                    if (AppConfig.isWindowsFfmpeg()) {
+                        cmd.add("-i");
+                        cmd.add("video=" + cam);
+                    } else if (AppConfig.isMac()) {
+                        cmd.add("-framerate");
+                        cmd.add("30");
+                        cmd.add("-i");
+                        cmd.add(cam);
+                    } else {
+                        cmd.add("-i");
+                        cmd.add(cam);
+                    }
                 }
+                cameraInputIndex = nextInputIndex++;
             }
         }
 
-        // ---------- 输入 1：麦克风 ----------
-        if (withAudio) {
-            String mic = effectiveMicDevice();
-            if (mic.startsWith("lavfi:")) {
-                // 测试/无硬件环境：ECHO_MIC_DEVICE=lavfi:sine=... 直接用虚拟源
+        if (includeScreenShare) {
+            if (AppConfig.isWindowsFfmpeg()) {
                 cmd.add("-f");
-                cmd.add("lavfi");
+                cmd.add("gdigrab");
+                cmd.add("-framerate");
+                cmd.add("15");
                 cmd.add("-i");
-                cmd.add(mic.substring("lavfi:".length()));
+                cmd.add("desktop");
             } else {
                 cmd.add("-f");
-                cmd.add(AppConfig.audioInputFormat());
-                if (AppConfig.isWindowsFfmpeg()) {
-                    cmd.add("-i");
-                    cmd.add("audio=" + mic);
-                } else if (AppConfig.isMac()) {
-                    cmd.add("-i");
-                    cmd.add(mic);
-                } else {
-                    cmd.add("-i");
-                    cmd.add(mic);
-                }
+                cmd.add("x11grab");
+                cmd.add("-framerate");
+                cmd.add("15");
+                cmd.add("-video_size");
+                cmd.add(screenCaptureSize());
+                cmd.add("-i");
+                cmd.add(System.getenv().getOrDefault("DISPLAY", ":0.0"));
             }
+            screenInputIndex = nextInputIndex;
         }
 
         // ---------- 输出 1：MP4 视频（带音轨，播放器可直接听到声音） ----------
         if (withVideo) {
-            int videoIndex = 0;
-            cmd.add("-map");
-            cmd.add(videoIndex + ":v");
+            if (includeScreenShare) {
+                cmd.add("-filter_complex");
+                String screenInput = "[" + screenInputIndex + ":v]scale="
+                        + "trunc(iw/2)*2:trunc(ih/2)*2";
+                if (withCamera) {
+                    cmd.add(screenInput + "[screen];[" + cameraInputIndex
+                            + ":v]scale=320:-2[camera];[screen][camera]"
+                            + "overlay=W-w-24:H-h-24[recorded]");
+                } else {
+                    cmd.add(screenInput + "[recorded]");
+                }
+                cmd.add("-map");
+                cmd.add("[recorded]");
+            } else {
+                cmd.add("-map");
+                cmd.add(cameraInputIndex + ":v");
+            }
             boolean x264 = supportsX264Options();
             cmd.add("-c:v");
             cmd.add(resolveVideoEncoder());
@@ -645,15 +817,16 @@ public class FfmpegService {
 
             // 音频：把麦克风流也混进 MP4，否则播放器打开是「哑片」
             if (withAudio) {
-                int audioIndex = 1;   // 有摄像头时麦克风是输入 1
                 cmd.add("-map");
-                cmd.add(audioIndex + ":a");
+                cmd.add(audioInputIndex + ":a");
                 cmd.add("-c:a");
                 cmd.add("aac");
                 cmd.add("-b:a");
                 cmd.add("128k");
             }
 
+            cmd.add("-flush_packets");
+            cmd.add("1");
             cmd.add("-f");
             cmd.add("mp4");
             cmd.add(AppConfig.toFfmpegPath(videoFile));
@@ -661,15 +834,15 @@ public class FfmpegService {
 
         // ---------- 输出 2：16 kHz 单声道 WAV（Whisper 要求的格式） ----------
         if (withAudio) {
-            // 麦克风在输入列表中的位置：有摄像头时是 1，否则是 0
-            int audioIndex = withVideo ? 1 : 0;
             cmd.add("-map");
-            cmd.add(audioIndex + ":a");
+            cmd.add(audioInputIndex + ":a");
             cmd.add("-c:a");
             cmd.add("pcm_s16le");
             cmd.add("-ar");
             cmd.add("16000");
             cmd.add("-ac");
+            cmd.add("1");
+            cmd.add("-flush_packets");
             cmd.add("1");
             cmd.add("-f");
             cmd.add("wav");
@@ -679,6 +852,50 @@ public class FfmpegService {
         return cmd;
     }
 
+    private void addAudioInput(List<String> cmd, String mic, String audioFormat) {
+        if (mic.startsWith("lavfi:")) {
+            cmd.add("-f");
+            cmd.add("lavfi");
+            cmd.add("-i");
+            cmd.add(mic.substring("lavfi:".length()));
+            return;
+        }
+
+        cmd.add("-f");
+        cmd.add(audioFormat);
+        if (AppConfig.isWindowsFfmpeg()) {
+            cmd.add("-audio_buffer_size");
+            cmd.add("50");
+        }
+        cmd.add("-i");
+        cmd.add(AppConfig.isWindowsFfmpeg() ? "audio=" + mic : mic);
+    }
+
+    private String screenCaptureSize() {
+        String configured = System.getenv("ECHO_SCREEN_SIZE");
+        if (configured != null && configured.matches("\\d+x\\d+")) {
+            return configured;
+        }
+        try {
+            java.awt.Dimension size = java.awt.Toolkit.getDefaultToolkit().getScreenSize();
+            return size.width + "x" + size.height;
+        } catch (RuntimeException e) {
+            return "1280x720";
+        }
+    }
+
+    private static boolean capturesCamera(CaptureMode mode) {
+        return mode == CaptureMode.CAMERA_AND_MIC
+                || mode == CaptureMode.CAMERA_AND_MIC_SEPARATE
+                || mode == CaptureMode.CAMERA_ONLY;
+    }
+
+    private static boolean capturesMicrophone(CaptureMode mode) {
+        return mode == CaptureMode.CAMERA_AND_MIC
+                || mode == CaptureMode.CAMERA_AND_MIC_SEPARATE
+                || mode == CaptureMode.MIC_ONLY;
+    }
+
     /**
      * 停止录制：向 stdin 写 {@code q} 让 FFmpeg 正常收尾，超时则强制结束。
      *
@@ -686,6 +903,17 @@ public class FfmpegService {
      * @return 实际生成文件的描述（可能只有 MP4 或只有 WAV）
      */
     public String stopRecording(RecordingSession session) {
+        return stopRecording(session, GRACEFUL_STOP_TIMEOUT_SEC);
+    }
+
+    /**
+     * 停止录制：向 stdin 写 {@code q} 让 FFmpeg 正常收尾，超时则强制结束。
+     *
+     * @param session                录制会话
+     * @param gracefulTimeoutSeconds 优雅退出最长等待秒数
+     * @return 实际生成文件的描述（可能只有 MP4 或只有 WAV）
+     */
+    public String stopRecording(RecordingSession session, int gracefulTimeoutSeconds) {
         if (session == null) {
             return "没有进行中的录制";
         }
@@ -696,23 +924,25 @@ public class FfmpegService {
         }
 
         // 1) 写入 q 触发优雅退出（FFmpeg 会写完 MP4 moov / WAV header）。
-        //    注意：这里只 flush 不 close，提前关流会让 FFmpeg 收不到后续写入；
-        //    等进程真正退出后再关流（下方 finally）。
+        //    使用原子标记避免退出流程并发重复写入或提前关流。
         OutputStream stdin = process.getOutputStream();
-        try {
-            stdin.write('q');
-            stdin.write('\n');
-            stdin.flush();
-        } catch (IOException e) {
-            System.err.println("[FfmpegService] 发送停止指令失败：" + e.getMessage());
+        if (session.stopRequested.compareAndSet(false, true)) {
+            try {
+                stdin.write('q');
+                stdin.write('\n');
+                stdin.flush();
+            } catch (IOException e) {
+                System.err.println("[FfmpegService] 发送停止指令失败：" + e.getMessage());
+            }
         }
 
         // 2) 等待退出（优先优雅，超时才强制）
+        int waitSec = Math.max(1, gracefulTimeoutSeconds);
         try {
-            if (!process.waitFor(GRACEFUL_STOP_TIMEOUT_SEC, TimeUnit.SECONDS)) {
+            if (!process.waitFor(waitSec, TimeUnit.SECONDS)) {
                 System.err.println("[FfmpegService] 优雅停止超时，强制结束进程");
                 process.destroy();
-                if (!process.waitFor(3, TimeUnit.SECONDS)) {
+                if (!process.waitFor(2, TimeUnit.SECONDS)) {
                     process.destroyForcibly();
                 }
             }
@@ -722,10 +952,12 @@ public class FfmpegService {
         }
 
         // 3) 进程退出后才关闭输入流
-        try {
-            stdin.close();
-        } catch (IOException ignored) {
-            // 进程已结束，关流失败无关紧要
+        if (!process.isAlive()) {
+            try {
+                stdin.close();
+            } catch (IOException ignored) {
+                // 进程已结束，关流失败无关紧要
+            }
         }
 
         return session.summary();
@@ -757,25 +989,53 @@ public class FfmpegService {
         }
         String chosen = "mpeg4";
         try {
-            Process p = new ProcessBuilder(AppConfig.ffmpegPath(), "-hide_banner", "-encoders")
-                    .redirectErrorStream(true).start();
-            try (BufferedReader r = new BufferedReader(
-                    new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = r.readLine()) != null) {
-                    if (line.contains("libx264")) {
-                        chosen = "libx264";
-                        break;
-                    }
-                }
+            String output = readCommandOutput(
+                    List.of(AppConfig.ffmpegPath(), "-hide_banner", "-encoders"),
+                    5,
+                    "ffmpeg-encoders");
+            if (output.contains("libx264")) {
+                chosen = "libx264";
             }
-            p.waitFor(5, TimeUnit.SECONDS);
         } catch (Exception e) {
             // 探测失败就用 mpeg4 兜底
         }
         // mpeg4 不支持 -preset/-tune/-tune zerolatency，需在命令里规避
         cachedVideoEncoder = chosen;
         return chosen;
+    }
+
+    /** 运行短时探测命令并在严格超时内收集输出，避免子进程挂起导致线程永久阻塞。 */
+    private String readCommandOutput(List<String> cmd, int timeoutSeconds, String threadName)
+            throws IOException {
+        Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+        StringBuilder out = new StringBuilder();
+        Thread reader = new Thread(() -> {
+            try (BufferedReader r = new BufferedReader(
+                    new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = r.readLine()) != null) {
+                    synchronized (out) {
+                        out.append(line).append('\n');
+                    }
+                }
+            } catch (IOException ignored) {
+            }
+        }, threadName);
+        reader.setDaemon(true);
+        reader.start();
+
+        try {
+            if (!p.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
+                p.destroyForcibly();
+            }
+            reader.join(500);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            p.destroyForcibly();
+        }
+        synchronized (out) {
+            return out.toString();
+        }
     }
 
     /** 当前编码器是否支持 ultrafast/zerolatency 这类 x264 专有参数。 */

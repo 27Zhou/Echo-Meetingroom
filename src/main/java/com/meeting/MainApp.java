@@ -9,8 +9,18 @@ import javafx.application.Application;
 import javafx.application.Platform;
 import javafx.scene.Parent;
 import javafx.scene.Scene;
+import javafx.scene.control.Alert;
 import javafx.stage.Stage;
 
+import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 /**
@@ -33,9 +43,12 @@ public class MainApp extends Application {
 
     private Stage primaryStage;
     private Scene scene;
+    private FileChannel instanceLockChannel;
+    private FileLock instanceLock;
 
     /** 当前正在展示的会议室视图；不在会议室时为 null。 */
-    private MeetingRoomView activeRoom;
+    private volatile MeetingRoomView activeRoom;
+    private volatile CompletableFuture<Void> roomShutdownFuture;
 
     /**
      * 退出流程是否已经开始。
@@ -46,6 +59,8 @@ public class MainApp extends Application {
      */
     private final java.util.concurrent.atomic.AtomicBoolean exiting =
             new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicBoolean shutdownHookRegistered =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
 
     @Override
     public void start(Stage stage) {
@@ -53,7 +68,27 @@ public class MainApp extends Application {
 
         // 运行期目录（data/videos、data/audio…）不存在则创建
         AppConfig.ensureDataDirs();
+        try {
+            if (!acquireInstanceLock()) {
+                Alert alert = new Alert(Alert.AlertType.INFORMATION);
+                alert.setTitle("EchoMeetingRoom 已运行");
+                alert.setHeaderText("检测到已有应用实例");
+                alert.setContentText("为避免摄像头、麦克风和录制文件冲突，请先关闭已打开的窗口。");
+                alert.showAndWait();
+                Platform.exit();
+                return;
+            }
+        } catch (IOException e) {
+            Alert alert = new Alert(Alert.AlertType.ERROR);
+            alert.setTitle("应用启动失败");
+            alert.setHeaderText("无法锁定应用数据目录");
+            alert.setContentText(e.getMessage());
+            alert.showAndWait();
+            Platform.exit();
+            return;
+        }
 
+        registerShutdownHook();
         showLogin();
 
         stage.setTitle(AppConfig.APP_NAME + " · " + AppConfig.APP_SLOGAN);
@@ -65,19 +100,18 @@ public class MainApp extends Application {
         //   2. 显式 Platform.exit() 夺回退出控制权。
         //
         // 为什么必须显式 exit：JavaFX 只在「最后一个窗口关闭」时自动 shutdown，
-        // 但只要还有任何非守护线程存活（例如被阻塞的外量子进程回调），
-        // JVM 就会一直挂着不退。主动 exit + stop() 里的看门狗，
-        // 保证任何情况下都能把程序关掉。
-        //
-        // ⚠️ 这里绝不能 await 任何可能超过 100ms 的操作，
-        //    否则用户会觉得「点了 × 但窗口卡住不动」。
-        stage.setOnCloseRequest(event -> quitApplication());
+        // 但只要还有任何非守护线程存活（例如被阻塞的外部进程回调），
+        // JVM 就会一直挂着不退。主动 exit + 看门狗，保证任何情况下都能把程序关掉。
+        stage.setOnCloseRequest(event -> {
+            event.consume();
+            quitApplication();
+        });
 
         // 兜底：某些窗口管理器（尤其是 WSLg / 远程桌面）不会把 × 转成
         // onCloseRequest，而是直接隐藏窗口。此时 JVM 仍在跑，
         // 用户看到的现象就是「窗口没了但程序还在」。
         //
-        // ⚠️ 这个监听器必须防重入：quitApplication() 里的 Platform.exit()
+        // ⚠️ 这个监听器必须防重入：quitApplication() 里的 hide()/Platform.exit()
         //    本身会让窗口隐藏，从而再次触发本监听器，形成「退出中又退出」。
         stage.showingProperty().addListener((obs, was, isNow) -> {
             if (was && !isNow && !exiting.get()) {
@@ -87,8 +121,25 @@ public class MainApp extends Application {
                     } catch (InterruptedException ignored) {
                         Thread.currentThread().interrupt();
                     }
-                    if (!primaryStage.isShowing() && !exiting.get()) {
-                        quitApplication();
+                    if (!exiting.get()) {
+                        try {
+                            Platform.runLater(() -> {
+                                if (!primaryStage.isShowing() && !exiting.get()) {
+                                    quitOnFxThread();
+                                }
+                            });
+                        } catch (IllegalStateException e) {
+                            forceBackgroundExit();
+                            return;
+                        }
+                        try {
+                            Thread.sleep(1000);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                        }
+                        if (!exiting.get()) {
+                            forceBackgroundExit();
+                        }
                     }
                 }, "window-hidden-exit");
                 t.setDaemon(true);
@@ -113,35 +164,67 @@ public class MainApp extends Application {
      * 交给后台线程，所以本方法本身很快返回。
      */
     private void releaseActiveRoom() {
-        if (activeRoom != null) {
+        MeetingRoomView room = this.activeRoom;
+        this.activeRoom = null;
+        if (room != null) {
             try {
-                activeRoom.shutdown();
+                this.roomShutdownFuture = room.shutdown();
             } catch (Exception e) {
                 System.err.println("[MainApp] 关闭会议室时出错：" + e.getMessage());
-            } finally {
-                activeRoom = null;
             }
         }
     }
 
-    /**
-     * 窗口关闭专用：先摘掉引用，确保即使 shutdown 内部出问题也不会重入。
-     */
-    private void releaseActiveRoomAsync() {
-        MeetingRoomView room = this.activeRoom;
-        this.activeRoom = null;
-        if (room == null) {
-            return;
-        }
+    private boolean acquireInstanceLock() throws IOException {
+        Path lockPath = AppConfig.dataDir().resolve(".application.lock");
+        Files.createDirectories(lockPath.getParent());
+        instanceLockChannel = FileChannel.open(lockPath,
+                StandardOpenOption.CREATE, StandardOpenOption.WRITE);
         try {
-            room.shutdown();
-        } catch (Exception e) {
-            System.err.println("[MainApp] 关闭会议室时出错：" + e.getMessage());
+            instanceLock = instanceLockChannel.tryLock();
+        } catch (OverlappingFileLockException e) {
+            instanceLockChannel.close();
+            instanceLockChannel = null;
+            return false;
+        } catch (IOException e) {
+            instanceLockChannel.close();
+            instanceLockChannel = null;
+            throw e;
+        }
+        if (instanceLock == null) {
+            instanceLockChannel.close();
+            instanceLockChannel = null;
+            return false;
+        }
+        return true;
+    }
+
+    private synchronized void releaseInstanceLock() {
+        if (instanceLock != null) {
+            try {
+                instanceLock.release();
+            } catch (IOException e) {
+                System.err.println("[MainApp] 释放应用实例锁失败：" + e.getMessage());
+            } finally {
+                instanceLock = null;
+            }
+        }
+        if (instanceLockChannel != null) {
+            try {
+                instanceLockChannel.close();
+            } catch (IOException e) {
+                System.err.println("[MainApp] 关闭应用实例锁文件失败：" + e.getMessage());
+            } finally {
+                instanceLockChannel = null;
+            }
         }
     }
 
     /** 显示登录界面（固定尺寸观感更好）。 */
     private void showLogin() {
+        if (exiting.get()) {
+            return;
+        }
         // 从会议室回到登录页前，先释放会议室资源
         releaseActiveRoom();
 
@@ -155,6 +238,9 @@ public class MainApp extends Application {
 
     /** 登录成功后切换到主界面（允许任意缩放）。 */
     private void showDashboard(User user) {
+        if (exiting.get()) {
+            return;
+        }
         // 回到主界面时清空并释放会议室
         releaseActiveRoom();
 
@@ -162,6 +248,10 @@ public class MainApp extends Application {
 
         // 会议视图切换：进入会议室替换根节点，离开时重建 Dashboard
         Consumer<Parent> enterMeeting = meetingView -> {
+            if (exiting.get()) {
+                return;
+            }
+            releaseActiveRoom();
             scene.setRoot(meetingView);
             // 记录当前会议室实例，供窗口关闭时释放资源
             activeRoom = (meetingView instanceof MeetingRoomView mrv) ? mrv : null;
@@ -239,88 +329,163 @@ public class MainApp extends Application {
     @Override
     public void stop() {
         // 只在「不是走 quitApplication 退出」时才需要兜底。
-        // 走 quitApplication 时它自己已经起了硬退出看门狗，
-        // 这里再起一个只会互相抢，没有意义。
-        if (exiting.get()) {
+        if (!exiting.compareAndSet(false, true)) {
             return;
         }
-        exiting.set(true);
 
-        releaseActiveRoom();
+        MeetingRoomView room = this.activeRoom;
+        this.activeRoom = null;
+        CompletableFuture<Void> cleanup = room == null ? null : room.shutdown();
+        this.roomShutdownFuture = cleanup;
 
-        Thread watchdog = new Thread(() -> {
-            try {
-                Thread.sleep(2000);
-            } catch (InterruptedException ignored) {
-                Thread.currentThread().interrupt();
-            }
-            // 到这里说明还有东西拦着 JVM，强制结束不留余地
-            Runtime.getRuntime().halt(0);
-        }, "app-exit-watchdog");
-        watchdog.setDaemon(true);
-        watchdog.start();
+        startExitWatchdog(room, cleanup, 400, "app-exit-watchdog");
     }
 
     /**
      * 统一的「退出应用」入口。
      * <p>
-     * 除了窗口 × 会被调用，也供 UI 上的退出按钮与快捷键使用。
-     * <p>
-     * 三条硬性要求：
-     * <ol>
-     *   <li><b>不能被重入</b>——{@code Platform.exit()} 会触发窗口隐藏监听器，
-     *       监听器又会想再退出一次，用 {@link #exiting} 打断；</li>
-     *   <li><b>不能在 FX 线程上等待</b>——所有耗时收尾都在后台线程；</li>
-     *   <li><b>必须真的结束进程</b>——某些环境下 {@code Platform.exit()} 之后
-     *       JVM 仍被非守护线程拖住（实测会拖到 Maven 超时 30 秒），
-     *       所以起一个看门狗定时 {@code halt}。</li>
-     * </ol>
+     * 可从任意线程调用：若当前不在 FX 应用线程，会投递到 FX 线程执行，
+     * 并附带超时兜底防止 FX 线程已被外部阻塞时无法退出。
      */
     private void quitApplication() {
+        if (Platform.isFxApplicationThread()) {
+            quitOnFxThread();
+            return;
+        }
+        if (exiting.get()) {
+            return;
+        }
+        try {
+            Platform.runLater(this::quitOnFxThread);
+        } catch (IllegalStateException e) {
+            forceBackgroundExit();
+            return;
+        }
+        Thread fallback = new Thread(() -> {
+            try {
+                Thread.sleep(1000);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            if (!exiting.get()) {
+                forceBackgroundExit();
+            }
+        }, "quit-fx-fallback");
+        fallback.setDaemon(true);
+        fallback.start();
+    }
+
+    private void quitOnFxThread() {
         // 已经开始了就不再重复触发
         if (!exiting.compareAndSet(false, true)) {
             return;
         }
 
-        // 先关掉所有还开着的模态对话框（Alert / Dialog）。
-        //
-        // 为什么必须先关：JavaFX 的 Dialog 会开启一个嵌套事件循环
-        // （enterNestedEventLoop），如果直接 Platform.exit() 把它掀掉，
-        // 会在 FX 线程抛出
-        //   IllegalArgumentException: Key not associated with a running event loop
-        // 虽然最终仍能退出，但控制台一片红，用户以为崩了。
+        // 先关掉所有还开着的模态对话框（Alert / Dialog），避免嵌套事件循环导致异常。
         closeAllDialogs();
 
-        // 后台收尾：释放会议室（停 FFmpeg / 停预览 / 停抓屏）
-        Thread cleanup = new Thread(() -> {
+        // 立即隐藏主窗口，让用户感知窗口第一时间关闭
+        if (primaryStage != null) {
             try {
-                releaseActiveRoomAsync();
+                primaryStage.hide();
             } catch (Exception ignored) {
             }
-        }, "app-exit-cleanup");
-        cleanup.setDaemon(true);
-        cleanup.start();
+        }
 
-        // 看门狗放在最开始启动：无论后面卡在哪，1.8 秒后一定结束进程。
-        //
-        // 为什么要 halt 而不是等：实测在 WSL + Maven 环境下，
-        // Platform.exit() 之后 JVM 要等近 30 秒才退出（Maven 侧的线程阻止），
-        // 用户体验就是「窗口没了，但 ps 里进程还在」。
-        // halt 会跳过 shutdown hook，代价是极端情况下录制文件最后
-        // 几百毫秒没写完；但 cleanup 线程已经先启动去停 FFmpeg 了，
-        // 1.8 秒足够它把 moov 写完。
-        Thread hardExit = new Thread(() -> {
+        // 在 FX 线程做毫秒级停止并把耗时子进程收尾交给后台线程
+        final MeetingRoomView room = this.activeRoom;
+        this.activeRoom = null;
+        CompletableFuture<Void> cleanup = null;
+        if (room != null) {
             try {
-                Thread.sleep(1800);
+                cleanup = room.shutdown();
+                this.roomShutdownFuture = cleanup;
+            } catch (Exception e) {
+                System.err.println("[MainApp] 关闭会议室时出错：" + e.getMessage());
+            }
+        }
+
+        startExitWatchdog(room, cleanup, room != null ? 300 : 500, "app-hard-exit");
+
+        // 通过 runLater 让当前事件/嵌套事件循环退栈后再终止 JavaFX 平台
+        Platform.runLater(Platform::exit);
+    }
+
+    /** FX 线程本身不可用时的兜底退出（例如窗口异常隐藏且 FX 线程被阻塞）。 */
+    private void forceBackgroundExit() {
+        if (!exiting.compareAndSet(false, true)) {
+            return;
+        }
+        MeetingRoomView room = this.activeRoom;
+        this.activeRoom = null;
+        CompletableFuture<Void> cleanup = room == null ? null : room.shutdownBackgroundOnly();
+        this.roomShutdownFuture = cleanup;
+        awaitAndFinalizeResources(room, cleanup, 4000);
+        try {
+            Platform.exit();
+        } catch (Exception ignored) {
+        }
+        Runtime.getRuntime().halt(0);
+    }
+
+    /**
+     * 注册 JVM 退出钩子，确保收到 SIGTERM / SIGINT（例如 {@code ./stop.sh} 或 Ctrl+C）时：
+     * <ol>
+     *   <li>能优雅停止正在运行的 FFmpeg / 抓屏子进程并释放实例锁；</li>
+     *   <li>若其他原生关闭钩子（如 AWT {@code XToolkit-Shutdown-Thread}）卡死，看门狗仍会强制结束 JVM。</li>
+     * </ol>
+     */
+    private void registerShutdownHook() {
+        if (!shutdownHookRegistered.compareAndSet(false, true)) {
+            return;
+        }
+        Thread hook = new Thread(() -> {
+            if (!exiting.compareAndSet(false, true)) {
+                awaitAndFinalizeResources(null, this.roomShutdownFuture, 2000);
+                return;
+            }
+
+            final MeetingRoomView room = this.activeRoom;
+            this.activeRoom = null;
+            final CompletableFuture<Void> cleanup = room == null
+                    ? null : room.shutdownBackgroundOnly();
+            this.roomShutdownFuture = cleanup;
+
+            startExitWatchdog(room, cleanup, 600, "sigterm-halt-watchdog");
+            awaitAndFinalizeResources(room, cleanup, 4000);
+        }, "app-jvm-shutdown-hook");
+        Runtime.getRuntime().addShutdownHook(hook);
+    }
+
+    /** 启动后台看门狗：等待资源收尾后兜底 halt，防止原生钩子或非守护线程拖死进程。 */
+    private void startExitWatchdog(MeetingRoomView room, CompletableFuture<Void> cleanup,
+                                   long graceAfterMs, String threadName) {
+        Thread watchdog = new Thread(() -> {
+            awaitAndFinalizeResources(room, cleanup, 4000);
+            try {
+                Thread.sleep(graceAfterMs);
             } catch (InterruptedException ignored) {
                 Thread.currentThread().interrupt();
             }
             Runtime.getRuntime().halt(0);
-        }, "app-hard-exit");
-        hardExit.setDaemon(true);
-        hardExit.start();
+        }, threadName);
+        watchdog.setDaemon(true);
+        watchdog.start();
+    }
 
-        Platform.exit();
+    /** 等待后台收尾，超时后兜底强杀残留子进程并释放单实例文件锁。 */
+    private void awaitAndFinalizeResources(MeetingRoomView room, CompletableFuture<Void> cleanup,
+                                           long timeoutMs) {
+        if (cleanup != null) {
+            try {
+                cleanup.get(timeoutMs, TimeUnit.MILLISECONDS);
+            } catch (Exception ignored) {
+            }
+        }
+        if (room != null) {
+            room.forceAbortProcesses();
+        }
+        releaseInstanceLock();
     }
 
     /**

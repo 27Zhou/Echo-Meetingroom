@@ -123,7 +123,7 @@ public class LoginView extends HBox {
 
         VBox highlights = new VBox(8,
                 brandFeature("•  本地摄像头 + 麦克风实时预览与录制"),
-                brandFeature("•  Whisper / OpenAI 自动生成会议纪要"),
+                brandFeature("•  本地 Whisper 模型自动生成会议纪要"),
                 brandFeature("•  历史会议检索与 Markdown 一键导出"));
         highlights.setPadding(new Insets(12, 0, 0, 0));
 

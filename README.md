@@ -13,8 +13,8 @@ EchoMeetingRoom 面向中小型团队/个人，提供「录制 → 转写 → �
 | --- | --- |
 | 用户与会员 | 注册（普通/月/季/年可选）/ 登录 / 会员有效期 / 模拟充值写库 |
 | 在线会议与屏幕共享 | 本地会议房间、屏幕共享、摄像头预览 |
-| 录制与音频抽取 | FFmpeg 录制屏幕并抽出 16 kHz 单声道 WAV |
-| 语音转写 | Whisper（**默认走 OpenAI 兼容 API**，本地 whisper.cpp 可选） |
+| 录制与音频抽取 | FFmpeg 录制屏幕共享画面与摄像头画中画，并抽出 16 kHz 单声道 WAV |
+| 语音转写 | 本地 whisper.cpp + GGML Whisper 模型（离线推理，不调用云 API） |
 | 会议纪要 | 转写整理为结构化纪要，支持导出 |
 | 会议概要查询 | 按时间/标题/关键词检索历史会议与纪要 |
 
@@ -174,11 +174,12 @@ EchoMeetingRoom/
 │   │   └── Meeting.java          # 会议实体（时长计算、转写状态判定）
 │   ├── service/
 │   │   ├── FfmpegService.java    # FFmpeg 采集封装（摄像头+麦克风 → MP4 + WAV）
-│   │   └── WhisperService.java   # 语音转写（任意 OpenAI 兼容 API + 本地 whisper.cpp）
+│   │   ├── MediaPlayerLauncher.java # 跨平台启动录像默认播放器
+│   │   └── WhisperService.java   # 使用本地 whisper.cpp 执行语音转写
 │   └── ui/
 │       ├── LoginView.java        # 登录 + 注册双 Tab（含用户类型/会员套餐）
 │       ├── DashboardView.java    # Zoom 风格主大厅（开会/加入/充值/纪要入口）
-│       ├── MeetingQueryView.java # 会议概要查询（检索 / 详情 / 重新转写 / 导出）
+│       ├── MeetingQueryView.java # 会议概要查询（检索 / 详情 / 回看 / 重新转写 / 导出）
 │       └── MeetingRoomView.java  # Zoom 风格会议室（倒计时/屏幕共享/录制/转写/聊天）
 └── data/                         # 运行期产物（videos/audio/summaries，已忽略）
 ```
@@ -227,11 +228,41 @@ WSL 里跑 Java 时，`java.awt.Robot` 与 Linux 版 ffmpeg 都拿不到 Windows
 
 > 功能是 `start.sh` 的子集（不处理数据库），保留它是因为不需要 Docker 时更轻量。
 > 若不想提交它，可加入 `.gitignore`。
+> 启动脚本优先选择名称中标明 Microphone/麦克风的 DirectShow 音频设备；如果列表未能识别，
+> Java 启动时会再枚举一次。请勿把 `ECHO_MIC_DEVICE` 设为空，否则会禁用麦克风采集。
 
 ### 5.3 关于 `data.zip`
 
 根目录如出现 `data.zip`，那是运行期产物（`data/`）的本地备份，**不应纳入版本控制**。
 `.gitignore` 已通过 `*.zip` 规则排除；确认无用后可直接删除，不影响项目运行。
+
+### 5.4 配置本地 Whisper 转写
+
+转写由 **whisper.cpp** 在本机运行，不需要 OpenAI API 密钥，也不会上传录音。
+Linux 可执行以下脚本编译 whisper.cpp 并下载多语言量化 `base-q5_1` 模型：
+
+```bash
+./setup-whisper.sh
+```
+
+Linux 脚本需要 `git`、`cmake`、C++ 编译器和 `curl`。Windows 安装 Git、CMake 和 Visual Studio C++ Build Tools 后，可运行：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\setup-whisper.ps1
+```
+
+程序默认查找：
+
+- Linux：`tools/whisper/whisper-cli`
+- Windows：`tools/whisper/whisper-cli.exe`
+- 模型：`tools/whisper/models/ggml-base-q5_1.bin`
+
+两个脚本会构建 whisper.cpp 并下载模型。多语言模型也可从
+[Hugging Face whisper.cpp 模型库](https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin)
+下载并保存到 `tools/whisper/models/ggml-base-q5_1.bin`。
+若文件放在其他位置，可通过 `ECHO_WHISPER_BIN`、`ECHO_WHISPER_MODEL` 指定路径。
+`ECHO_WHISPER_LANGUAGE` 默认为 `zh`，设为空可让 Whisper 自动检测语言；
+设置 `ECHO_WHISPER_MODE=OFF` 可关闭转写。构建产物和模型位于 `tools/`，不会提交到 Git。
 
 ---
 
@@ -247,31 +278,34 @@ WSL 里跑 Java 时，`java.awt.Robot` 与 Linux 版 ffmpeg 都拿不到 Windows
 **Q：Linux 下窗口打不开？**
 需要图形桌面环境。WSL2 需启用 WSLg 或配置 X Server，并让 `DISPLAY` 指向它。
 
+**Q：录像只有摄像头，没有屏幕共享画面？**
+录制前先开启屏幕共享并等待预览就绪，再开始录制。MP4 会以桌面为主画面、摄像头为画中画；
+录制期间会锁定共享开关，避免停止共享后仍继续采集桌面。Windows 使用 FFmpeg `gdigrab`，
+Linux 使用 X11 `x11grab`；macOS 当前不支持把共享桌面写入录制文件。
+
+**Q：录制后如何回看？**
+停止录制后可在完成提示中选择「立即回看」，也可在「会议概要查询」中选中会议并点击「回看录像」。
+WSL 下会把录像路径转换为 Windows 路径并交给 Windows 文件关联打开；原生 Linux 使用 `xdg-open`。
+
+**Q：录制结束提示没有音频，转写没有启动？**
+转写必须有本次录制产生的 WAV 文件。WSL 通常不能通过 Linux PulseAudio 直接访问 Windows 麦克风，
+请用 `./start.sh` 或 `./run-with-windows-camera.sh` 启动，让 Windows FFmpeg/DirectShow 采集设备；
+检查启动日志识别到的麦克风名称和录制开始时是否出现 FFmpeg 降级信息。仅有 MP4 画面时不会假装转写成功。
+
+**Q：怎样删除整条历史会议？**
+在「会议概要查询」中选中会议后点击「删除会议」，确认后会同时删除数据库记录及关联的录像、音频和纪要文件。
+「删除纪要」只清除纪要，不会删除会议记录或录音。
+
 **Q：为什么不用 Spring Boot？**
 答辩周期只有 7 天，且部署在单机演示环境。JDBC + 手写 DAO 足够，代码量少、启动快、易讲解。
 
 **Q：目前核心功能做到哪一步了？**
-6 大基础功能代码均已落地：注册/登录、会员模拟充值、Zoom 风格会议室（屏幕共享+倒计时+FFmpeg 录制 MP4/WAV）、OpenAI 兼容 API 语音转写、纪要文件保存及「会议概要查询」关键字检索。
+6 大基础功能代码均已落地：注册/登录、会员模拟充值、Zoom 风格会议室（屏幕共享+倒计时+FFmpeg 录制 MP4/WAV）、本地 whisper.cpp 语音转写、纪要文件保存及「会议概要查询」关键字检索。
 
 **Q：语音转写怎么开启？**
-需要任意 **OpenAI 兼容** 的音频转写服务（OpenAI / Groq / DeepInfra / 硅基流动 /
-本地 vLLM、Ollama 等），只要端点形如 `.../audio/transcriptions`：
-
-```bash
-export ECHO_WHISPER_API_KEY="sk-xxx"
-# 可选：换服务商与模型
-export ECHO_WHISPER_API_URL="https://api.groq.com/openai/v1/audio/transcriptions"
-export ECHO_WHISPER_API_MODEL="whisper-large-v3"
-./start.sh
-```
-
-未配置密钥也能正常录制，只是「生成纪要」会提示未就绪；
-已录好的会议可在「会议概要查询」里配置密钥后重新转写。
-
-**Q：转写报 400 / 422？**
-部分服务不支持 `verbose_json` 与 `timestamp_granularities[]`。
-程序会自动降级为 `response_format=json` 重试一次（只返回全文、没有时间戳），
-无需手工修改；也可显式设 `ECHO_WHISPER_VERBOSE=false` 从一开始就不用时间戳。
+按上文运行 `./setup-whisper.sh` 并确保本地程序和模型文件存在。会议录制停止并保存后会自动生成纪要；
+已录好的会议可在「会议概要查询」中选择并重新转写。若本地依赖缺失，应用会提示检查 whisper.cpp
+和模型文件，录制及其他功能仍可使用。
 
 **Q：`meetings` 一直是空的？**
 检查录制是否真的开始过（有录制才会有会议记录），以及数据库连接是否指向

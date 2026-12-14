@@ -172,6 +172,36 @@ public final class AppConfig {
         }
     }
 
+    /* ==================== 原生程序路径 ==================== */
+
+    /** 项目根目录（mvn javafx:run / 启动脚本运行时即当前工作目录）。 */
+    public static Path projectRoot() {
+        return Paths.get("").toAbsolutePath().normalize();
+    }
+
+    /**
+     * 传给原生程序（whisper.cpp 等）的路径：能相对项目根就给相对路径。
+     * <p>
+     * whisper.cpp 的 Windows 构建拿到含中文的绝对路径会直接崩溃（0xC0000409：
+     * 打完 “loading model from ...” 就无输出退出），改成相对路径即可正常推理；
+     * 跨盘符等无法相对化的场景仍回退绝对路径。
+     */
+    public static String cliPath(Path path) {
+        if (path == null) {
+            return "";
+        }
+        Path abs = path.toAbsolutePath().normalize();
+        try {
+            Path rel = projectRoot().relativize(abs);
+            if (!rel.isAbsolute() && !rel.startsWith("..")) {
+                return rel.toString();
+            }
+        } catch (IllegalArgumentException ignored) {
+            // 跨盘符无法相对化，退回绝对路径
+        }
+        return abs.toString();
+    }
+
     /* ==================== 采集设备（摄像头 / 麦克风） ==================== */
 
     /**

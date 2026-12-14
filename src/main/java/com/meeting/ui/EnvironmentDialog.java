@@ -47,9 +47,10 @@ public final class EnvironmentDialog {
         dialog.getDialogPane().setContent(box);
 
         ButtonType refreshType = new ButtonType("重新检测", ButtonBar.ButtonData.OTHER);
+        ButtonType micTestType = new ButtonType("测试麦克风（2秒）", ButtonBar.ButtonData.OTHER);
         ButtonType copyType = new ButtonType("复制诊断信息", ButtonBar.ButtonData.OTHER);
         ButtonType closeType = new ButtonType("关闭", ButtonBar.ButtonData.CANCEL_CLOSE);
-        dialog.getDialogPane().getButtonTypes().addAll(refreshType, copyType, closeType);
+        dialog.getDialogPane().getButtonTypes().addAll(refreshType, micTestType, copyType, closeType);
 
         Runnable refresh = () -> {
             tip.setText("检测中…");
@@ -84,6 +85,26 @@ public final class EnvironmentDialog {
                 cc.putString(info.getText());
                 Clipboard.getSystemClipboard().setContent(cc);
                 tip.setText("已复制到剪贴板");
+                e.consume();
+            });
+        }
+        if (dialog.getDialogPane().lookupButton(micTestType) instanceof Button b) {
+            b.addEventFilter(ActionEvent.ACTION, e -> {
+                tip.setText("正在测试麦克风（请说话）…");
+                Task<String> task = new Task<>() {
+                    @Override
+                    protected String call() {
+                        return Diagnostics.testMicrophone(2);
+                    }
+                };
+                task.setOnSucceeded(ev -> {
+                    info.appendText("\n【测试麦克风】\n" + task.getValue() + "\n");
+                    tip.setText("麦克风测试完成");
+                });
+                task.setOnFailed(ev -> tip.setText("麦克风测试失败：" + task.getException()));
+                Thread t = new Thread(task, "mic-self-test");
+                t.setDaemon(true);
+                t.start();
                 e.consume();
             });
         }

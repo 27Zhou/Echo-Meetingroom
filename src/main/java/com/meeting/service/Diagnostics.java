@@ -20,8 +20,7 @@ public final class Diagnostics {
     private Diagnostics() {
     }
 
-    /** 收集完整诊断文本（可能运行 ffmpeg / git，耗时约 1~3 秒，调用方应放后台线程）。 */
-    public static String collectReport() {
+    /** 收集完整诊断文本（可能运行 ffmpeg / git，耗时约 1~3 秒，调用方应放后台线程）。 */    public static String collectReport() {
         StringBuilder sb = new StringBuilder();
         line(sb, "应用", AppConfig.APP_NAME + " v" + AppConfig.APP_VERSION);
         line(sb, "运行环境", System.getProperty("os.name") + " " + System.getProperty("os.version")
@@ -98,6 +97,47 @@ public final class Diagnostics {
         line(sb, "  纪要", AppConfig.summaryDir().toString());
         line(sb, "  临时", AppConfig.tempDir().toString());
         return sb.toString();
+    }
+
+    /**
+     * 麦克风自检：用 Java Sound 录 {@code seconds} 秒，计算峰值电平并返回可读结果。
+     * 用于界面上的「测试麦克风」按钮（在后台线程调用）。
+     */
+    public static String testMicrophone(int seconds) {
+        if (!JavaSoundRecorder.isAvailable()) {
+            return "Java Sound 不可用：当前系统不支持 16 kHz 单声道录音。";
+        }
+        java.nio.file.Path tmp = null;
+        try {
+            tmp = java.nio.file.Files.createTempFile("echo-mic-test-", ".wav");
+            JavaSoundRecorder rec = new JavaSoundRecorder();
+            if (!rec.start(tmp, m -> { })) {
+                return "测试失败：无法打开录音设备（可能被其他程序占用）。";
+            }
+            Thread.sleep(Math.max(500L, seconds * 1000L));
+            rec.stop();
+            byte[] data = java.nio.file.Files.readAllBytes(tmp);
+            int peak = 0;
+            for (int i = 44; i + 1 < data.length; i += 2) {
+                short s = (short) ((data[i] & 0xFF) | (data[i + 1] << 8));
+                peak = Math.max(peak, Math.abs((int) s));
+            }
+            String level = peak < 100
+                    ? "基本静音（峰值 " + peak + "/32767）—— 请检查麦克风是否静音、系统录音权限，或对着麦克风说话后重试"
+                    : "检测到声音（峰值 " + peak + "/32767）";
+            return "录音设备：" + rec.getDeviceName()
+                    + "\n时长：" + seconds + " 秒，有效数据 " + Math.max(0, data.length - 44) + " 字节"
+                    + "\n" + level;
+        } catch (Exception e) {
+            return "测试失败：" + e.getMessage();
+        } finally {
+            if (tmp != null) {
+                try {
+                    java.nio.file.Files.deleteIfExists(tmp);
+                } catch (Exception ignored) {
+                }
+            }
+        }
     }
 
     private static void line(StringBuilder sb, String k, String v) {

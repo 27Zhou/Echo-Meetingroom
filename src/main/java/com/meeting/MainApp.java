@@ -71,6 +71,8 @@ public class MainApp extends Application {
 
         // 运行期目录（data/videos、data/audio…）不存在则创建
         AppConfig.ensureDataDirs();
+        System.out.println("[启动] JavaSound 录音可用=" + com.meeting.service.JavaSoundRecorder.isAvailable()
+                + "，录音设备=" + com.meeting.service.JavaSoundRecorder.listCaptureDevices());
         try {
             if (!acquireInstanceLock()) {
                 DialogUtil.alert(stage, Alert.AlertType.INFORMATION,

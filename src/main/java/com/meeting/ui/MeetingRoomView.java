@@ -300,6 +300,10 @@ public class MeetingRoomView extends BorderPane {
                 boolean javaAudio = !ffmpegAudio && AppConfig.hasMicConfigured()
                         && JavaSoundRecorder.isAvailable();
                 boolean hasAudio = ffmpegAudio || javaAudio;
+                System.out.println("[设备探测] detected=" + (p != null && p.detected())
+                        + " video=" + hasVideo + " ffmpegAudio=" + ffmpegAudio
+                        + " javaAudio=" + javaAudio + " hasMicConfigured=" + AppConfig.hasMicConfigured()
+                        + " javaSoundAvailable=" + JavaSoundRecorder.isAvailable());
                 cameraAvailable = hasVideo;
                 micAvailable = hasAudio;
                 boolean changed = false;
@@ -2274,6 +2278,7 @@ public class MeetingRoomView extends BorderPane {
         String line = "[" + java.time.LocalTime.now()
                 .format(java.time.format.DateTimeFormatter.ofPattern("HH:mm:ss"))
                 + "] " + who + "：" + text + "\n";
+        System.out.print(line);   // 同步写入控制台/启动日志，方便排查界面问题
         Platform.runLater(() -> {
             chatArea.appendText(line);
             chatArea.setScrollTop(Double.MAX_VALUE);

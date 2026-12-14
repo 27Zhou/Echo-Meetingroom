@@ -210,10 +210,11 @@ public final class JavaSoundRecorder {
      * 选择 Java Sound 录音混音器：
      * <ol>
      *   <li>若显式设置环境变量 {@code ECHO_MIC_DEVICE}，按名称/品牌匹配（例如 "iKF-V11 Pro"）；</li>
-     *   <li>否则优先 DirectSound 的「主声音捕获驱动程序」，它跟随 Windows 默认录音设备；</li>
-     *   <li>再否则交给 Java Sound 默认线路。</li>
+     *   <li>否则跳过 DirectSound 的「主声音捕获驱动程序」（实测在本机返回近乎全零的静音数据），
+     *       取第一个真实录音设备（本机为 Windows 默认的耳机麦克风）；</li>
+     *   <li>都找不到时返回 null，交给 {@link AudioSystem#getLine} 兜底。</li>
      * </ol>
-     * 注意：不能用 {@link AppConfig#micDevice()} 的默认 ffmpeg 名称来选 Java Sound 设备，
+     * 不能用 {@link AppConfig#micDevice()} 的默认 ffmpeg 名称来选 Java Sound 设备，
      * 否则 Windows 默认麦克风是 USB 耳机时会被强制切到板载阵列。
      */
     private static Mixer.Info selectMixer(DataLine.Info info) {
@@ -234,7 +235,6 @@ public final class JavaSoundRecorder {
                 }
             }
         }
-        // Windows 默认录音设备：DirectSound 主声音捕获驱动
         for (Mixer.Info mi : AudioSystem.getMixerInfo()) {
             try {
                 Mixer mixer = AudioSystem.getMixer(mi);
@@ -243,8 +243,9 @@ public final class JavaSoundRecorder {
                 }
                 String name = (mi.getName() + " " + mi.getDescription()).toLowerCase(Locale.ROOT);
                 if (name.contains("主声音捕获") || name.contains("primary sound capture")) {
-                    return mi;
+                    continue;   // DirectSound mapper：实测拾音极弱/接近静音
                 }
+                return mi;
             } catch (Exception ignored) {
             }
         }
@@ -268,23 +269,9 @@ public final class JavaSoundRecorder {
     private static String detectMixerName(DataLine.Info info) {
         Mixer.Info chosen = selectMixer(info);
         if (chosen != null) {
-            String name = chosen.getName();
-            if (name.contains("主声音捕获") || name.toLowerCase(Locale.ROOT)
-                    .contains("primary sound capture")) {
-                return "Windows 默认录音设备（" + name + "）";
-            }
-            return name;
+            return chosen.getName();
         }
-        for (Mixer.Info mi : AudioSystem.getMixerInfo()) {
-            try {
-                Mixer mixer = AudioSystem.getMixer(mi);
-                if (mixer.isLineSupported(info)) {
-                    return mi.getName();
-                }
-            } catch (Exception ignored) {
-            }
-        }
-        return "默认录音设备";
+        return "Windows 默认录音设备";
     }
 
     private static void writeWavHeader(FileOutputStream fos, long dataLen) throws IOException {

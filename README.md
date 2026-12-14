@@ -174,14 +174,27 @@ EchoMeetingRoom/
 │   │   ├── User.java             # 用户实体（含会员状态判定）
 │   │   └── Meeting.java          # 会议实体（时长计算、转写状态判定）
 │   ├── service/
-│   │   ├── FfmpegService.java    # FFmpeg 采集封装（摄像头+麦克风 → MP4 + WAV）
+│   │   ├── FfmpegService.java    # FFmpeg 采集封装（摄像头+麦克风 → MP4 + WAV）+ 设备探测
+│   │   ├── JavaSoundRecorder.java# FFmpeg 无音频设备时的麦克风录音兜底（16k 单声道 WAV）
 │   │   ├── MediaPlayerLauncher.java # 跨平台启动录像默认播放器
-│   │   └── WhisperService.java   # 使用本地 whisper.cpp 执行语音转写
+│   │   ├── WhisperService.java   # 使用本地 whisper.cpp 执行语音转写
+│   │   ├── Diagnostics.java      # 环境诊断与麦克风自检
+│   │   ├── SummaryStore.java     # 纪要文件命名 / 覆盖写入
+│   │   ├── MeetingFilter.java    # 会议时间范围筛选
+│   │   └── ProcessCleanup.java   # 子进程统一清理（防泄漏/防死锁）
 │   └── ui/
 │       ├── LoginView.java        # 登录 + 注册双 Tab（含用户类型/会员套餐）
 │       ├── DashboardView.java    # Zoom 风格主大厅（开会/加入/充值/纪要入口）
 │       ├── MeetingQueryView.java # 会议概要查询（检索 / 详情 / 回看 / 重新转写 / 导出）
-│       └── MeetingRoomView.java  # Zoom 风格会议室（倒计时/屏幕共享/录制/转写/聊天）
+│       ├── MeetingRoomView.java  # Zoom 风格会议室（倒计时/屏幕共享/录制/转写/聊天）
+│       ├── EnvironmentDialog.java# 环境诊断对话框
+│       └── DialogUtil.java       # 统一对话框（绑定主窗口、置顶）
+├── tests/                        # 独立测试套件（与 src 分离，129 条自动化用例）
+│   ├── 一键测试.bat
+│   ├── run-tests.ps1
+│   ├── TestRunner.java
+│   ├── assets/jfk.wav            # 真实语音转写样本
+│   └── legacy/                   # 早期冒烟脚本
 └── data/                         # 运行期产物（videos/audio/summaries，已忽略）
 ```
 
@@ -276,6 +289,24 @@ powershell -ExecutionPolicy Bypass -File .\setup-whisper.ps1
 - **时间范围筛选**：会议概要查询支持 全部时间 / 今天 / 最近 7 天 / 最近 30 天。
 - **会议号复制**：点击会议室左上角会议 ID 可复制到剪贴板。
 - **输入校验**：会议主题 ≤ 200 字、密码 6~100 位、联系方式 ≤ 100 字符。
+
+### 5.6 自动化测试（`tests/`，与 `src/` 分离）
+
+测试套件独立放在仓库顶层 `tests/`，共 **129 条**自动化用例，覆盖：
+
+- 环境/配置/用户模型/数据库 DAO/会议生命周期/Whisper/屏幕采集/进程清理/编码注入并发
+- 新增功能（纪要覆盖、设备解析、诊断报告、时间筛选）
+- Java Sound 麦克风兜底（WAV 头与 16 kHz 格式、实际录制）
+- 真实语音转写（`tests/assets/jfk.wav`，识别关键词与耗时）
+
+```powershell
+# 在仓库根目录运行，跑完自动打开 HTML 报告
+powershell -ExecutionPolicy Bypass -File .\tests\run-tests.ps1 -Open
+
+# 或直接双击 tests\一键测试.bat
+```
+
+缺少数据库/FFmpeg/Whisper/桌面时，相关用例会自动 SKIP；通过 `ECHO_DB_URL` 等环境变量可指向其它数据库。报告输出在 `tests\报告\`（已被 `.gitignore` 忽略）。
 
 ---
 

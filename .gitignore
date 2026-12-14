@@ -25,6 +25,9 @@ tools/
 *.onnx
 *.gguf
 
+# 仓库自带测试语音样本（允许入库）
+!tests/assets/jfk.wav
+
 # ---------- 日志与临时文件 ----------
 logs/
 *.log

@@ -80,6 +80,17 @@ public final class Diagnostics {
         }
         sb.append('\n');
 
+        sb.append("【Java Sound 音频兜底】\n");
+        try {
+            java.util.List<String> jdev = JavaSoundRecorder.listCaptureDevices();
+            line(sb, "  可用性", JavaSoundRecorder.isAvailable() ? "可用" : "不可用");
+            line(sb, "  录音设备(" + jdev.size() + ")",
+                    jdev.isEmpty() ? "未检测到" : String.join(" | ", jdev));
+        } catch (Throwable t) {
+            line(sb, "  ", "检查失败：" + t.getMessage());
+        }
+        sb.append('\n');
+
         sb.append("【数据目录】\n");
         line(sb, "  根目录", AppConfig.dataDir().toString());
         line(sb, "  录像", AppConfig.videoDir().toString());

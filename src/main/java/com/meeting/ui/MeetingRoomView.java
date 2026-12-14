@@ -5,6 +5,7 @@ import com.meeting.dao.MeetingDao;
 import com.meeting.model.User;
 import com.meeting.service.FfmpegCameraPreview;
 import com.meeting.service.FfmpegService;
+import com.meeting.service.JavaSoundRecorder;
 import com.meeting.service.MediaPlayerLauncher;
 import com.meeting.service.ScreenCapturer;
 import com.meeting.service.SummaryStore;
@@ -294,7 +295,11 @@ public class MeetingRoomView extends BorderPane {
                     return;
                 }
                 boolean hasVideo = p == null || !p.detected() || p.hasVideo();
-                boolean hasAudio = p == null || !p.detected() || p.hasAudio();
+                boolean ffmpegAudio = p == null || !p.detected() || p.hasAudio();
+                // FFmpeg 看不到声卡时，Java Sound 仍可能访问系统录音端点（本机就是这样）
+                boolean javaAudio = !ffmpegAudio && AppConfig.hasMicConfigured()
+                        && JavaSoundRecorder.isAvailable();
+                boolean hasAudio = ffmpegAudio || javaAudio;
                 cameraAvailable = hasVideo;
                 micAvailable = hasAudio;
                 boolean changed = false;
@@ -308,6 +313,10 @@ public class MeetingRoomView extends BorderPane {
                     changed = true;
                     appendChatOnFxThread("系统", "未检测到可用麦克风设备，已自动静音。"
                             + "可点击「共享屏幕」后开始录制，仅录制屏幕画面。");
+                }
+                if (javaAudio) {
+                    appendChatOnFxThread("系统",
+                            "FFmpeg 未检测到声卡采集设备，已启用 Java Sound 录音兜底，麦克风仍可用。");
                 }
                 if (!hasVideo && !hasAudio && p != null && p.detected()) {
                     appendChatOnFxThread("系统", "当前没有可用的摄像头/麦克风："
@@ -343,7 +352,8 @@ public class MeetingRoomView extends BorderPane {
                     return;
                 }
                 boolean okVideo = p == null || !p.detected() || p.hasVideo();
-                boolean okAudio = p == null || !p.detected() || p.hasAudio();
+                boolean okAudio = p == null || !p.detected() || p.hasAudio()
+                        || (AppConfig.hasMicConfigured() && JavaSoundRecorder.isAvailable());
                 cameraAvailable = okVideo;
                 micAvailable = okAudio;
                 if (wantAudio) {
@@ -1735,8 +1745,11 @@ public class MeetingRoomView extends BorderPane {
                 case SCREEN_ONLY -> "";
             };
         }
+        if (s.isAudioFallback()) {
+            modeText += "（音频：Java Sound 兜底，FFmpeg 未检测到可用麦克风）";
+        }
         appendChat("系统", "录制中（" + modeText + "）");
-        if (micOn && s.getMode() != FfmpegService.CaptureMode.CAMERA_AND_MIC
+        if (micOn && !s.isAudioFallback() && s.getMode() != FfmpegService.CaptureMode.CAMERA_AND_MIC
                 && s.getMode() != FfmpegService.CaptureMode.CAMERA_AND_MIC_SEPARATE
                 && s.getMode() != FfmpegService.CaptureMode.MIC_ONLY) {
             appendChat("系统", "⚠ 麦克风未能采集（已自动降级为无音轨录制），结束录制后无法生成转写纪要。");

@@ -91,12 +91,21 @@ public class FfmpegService {
         private final Process process;
         private final List<String> command;
         private final LocalDateTime startedAt;
+        /** 非空表示音频由 Java Sound 兜底录制（FFmpeg 不采集音频）。 */
+        private final JavaSoundRecorder audioRecorder;
         private final java.util.concurrent.atomic.AtomicBoolean stopRequested =
                 new java.util.concurrent.atomic.AtomicBoolean(false);
 
         RecordingSession(String meetingTitle, Path videoPath, Path audioPath,
                          CaptureMode mode, boolean screenCaptured,
                          Process process, List<String> command) {
+            this(meetingTitle, videoPath, audioPath, mode, screenCaptured, process, command, null);
+        }
+
+        RecordingSession(String meetingTitle, Path videoPath, Path audioPath,
+                         CaptureMode mode, boolean screenCaptured,
+                         Process process, List<String> command,
+                         JavaSoundRecorder audioRecorder) {
             this.meetingTitle = meetingTitle;
             this.videoPath = videoPath;
             this.audioPath = audioPath;
@@ -104,6 +113,7 @@ public class FfmpegService {
             this.screenCaptured = screenCaptured;
             this.process = process;
             this.command = command;
+            this.audioRecorder = audioRecorder;
             this.startedAt = LocalDateTime.now();
         }
 
@@ -132,7 +142,18 @@ public class FfmpegService {
         }
 
         public boolean isAlive() {
-            return process.isAlive();
+            return (process != null && process.isAlive())
+                    || (audioRecorder != null && audioRecorder.isRecording());
+        }
+
+        /** 音频是否来自 Java Sound 兜底（FFmpeg dshow 没有可用音频设备时）。 */
+        public boolean isAudioFallback() {
+            return audioRecorder != null;
+        }
+
+        /** Java Sound 录音设备名（非兜底时返回空串）。 */
+        public String getAudioFallbackDevice() {
+            return audioRecorder == null ? "" : audioRecorder.getDeviceName();
         }
 
         /** 供界面展示实际执行的命令（排查问题用）。 */
@@ -147,7 +168,7 @@ public class FfmpegService {
 
         /** 音频文件是否真的产生了内容。 */
         public boolean hasAudio() {
-            return capturesMicrophone(mode) && sizeOf(audioPath) > 1024;
+            return (capturesMicrophone(mode) || audioRecorder != null) && sizeOf(audioPath) > 1024;
         }
 
         public String summary() {
@@ -393,27 +414,80 @@ public class FfmpegService {
         // 候选模式按用户开关收敛
         List<CaptureMode> order = buildCandidateOrder(enableCamera, enableMic, includeScreenShare);
 
-        RecordingAttemptResult primaryAttempt = tryStartCandidates(
-                order, meetingTitle, includeScreenShare, logSink);
-        if (primaryAttempt.session != null) {
-            return primaryAttempt.session;
-        }
-        IOException lastError = primaryAttempt.lastError;
-
-        // 屏幕共享采集（如 Windows gdigrab error 5 / Linux x11grab 失败）时，
-        // 降级去掉屏幕共享再重试摄像头/麦克风，避免整场录制一起失败。
-        if (includeScreenShare && (enableCamera || enableMic)) {
-            log(logSink, "[降级] 桌面屏幕采集启动失败（"
-                    + (lastError == null ? "未知错误" : firstLine(lastError.getMessage()))
-                    + "），将放弃桌面画面并降级为仅录制摄像头/麦克风…");
-            List<CaptureMode> fallbackOrder = buildCandidateOrder(enableCamera, enableMic, false);
-            RecordingAttemptResult fallbackAttempt = tryStartCandidates(
-                    fallbackOrder, meetingTitle, false, logSink);
-            if (fallbackAttempt.session != null) {
-                return fallbackAttempt.session;
+        // 把「需要麦克风的模式」与「无声模式」拆开：
+        //   1) 先尝试 FFmpeg 的音频模式（摄像头+麦克风 / 仅麦克风）；
+        //   2) 失败后尝试 Java Sound 音频兜底（只要 Java Sound 可用）；
+        //   3) 最后才退化为无声视频模式（仅摄像头 / 仅屏幕）。
+        // 这样在「有麦克风但 FFmpeg 打不开」的机器上仍能拿到音轨用于转写。
+        List<CaptureMode> audioModes = new ArrayList<>();
+        List<CaptureMode> silentModes = new ArrayList<>();
+        for (CaptureMode m : order) {
+            if (capturesMicrophone(m)) {
+                audioModes.add(m);
+            } else {
+                silentModes.add(m);
             }
-            if (fallbackAttempt.lastError != null) {
-                lastError = fallbackAttempt.lastError;
+        }
+        if (!enableMic) {
+            silentModes = new ArrayList<>(order);
+            audioModes.clear();
+        }
+
+        IOException lastError = null;
+        if (!audioModes.isEmpty()) {
+            RecordingAttemptResult audioAttempt = tryStartCandidates(
+                    audioModes, meetingTitle, includeScreenShare, logSink);
+            if (audioAttempt.session != null) {
+                return audioAttempt.session;
+            }
+            lastError = audioAttempt.lastError;
+
+            // 屏幕共享采集（如 Windows gdigrab error 5 / Linux x11grab 失败）时，
+            // 降级去掉屏幕共享再重试摄像头/麦克风，避免整场录制一起失败。
+            if (includeScreenShare && (enableCamera || enableMic)) {
+                log(logSink, "[降级] 桌面屏幕采集启动失败（"
+                        + (lastError == null ? "未知错误" : firstLine(lastError.getMessage()))
+                        + "），将放弃桌面画面并降级为仅录制摄像头/麦克风…");
+                RecordingAttemptResult fallbackAttempt = tryStartCandidates(
+                        audioModes, meetingTitle, false, logSink);
+                if (fallbackAttempt.session != null) {
+                    return fallbackAttempt.session;
+                }
+                if (fallbackAttempt.lastError != null) {
+                    lastError = fallbackAttempt.lastError;
+                }
+            }
+        }
+
+        // FFmpeg 无法提供音频输入时（Windows 声卡驱动未注册 DirectShow 采集滤镜很常见），
+        // 尝试 Java Sound 录音兜底：视频仍由 FFmpeg 录制，音频由 Java Sound 写成 WAV。
+        if (enableMic && AppConfig.hasMicConfigured() && JavaSoundRecorder.isAvailable()) {
+            RecordingSession javaAudio = tryStartWithJavaAudio(meetingTitle, enableCamera,
+                    includeScreenShare, logSink);
+            if (javaAudio != null) {
+                return javaAudio;
+            }
+        }
+
+        // 最后退化为无声视频模式（仅摄像头 / 仅屏幕）
+        if (!silentModes.isEmpty()) {
+            RecordingAttemptResult silentAttempt = tryStartCandidates(
+                    silentModes, meetingTitle, includeScreenShare, logSink);
+            if (silentAttempt.session != null) {
+                return silentAttempt.session;
+            }
+            if (silentAttempt.lastError != null) {
+                lastError = silentAttempt.lastError;
+            }
+            if (includeScreenShare && enableCamera) {
+                RecordingAttemptResult fallbackAttempt = tryStartCandidates(
+                        silentModes, meetingTitle, false, logSink);
+                if (fallbackAttempt.session != null) {
+                    return fallbackAttempt.session;
+                }
+                if (fallbackAttempt.lastError != null) {
+                    lastError = fallbackAttempt.lastError;
+                }
             }
         }
 
@@ -435,6 +509,84 @@ public class FfmpegService {
                 + (lastError == null ? "" : firstLine(lastError.getMessage()))
                 + diagnoseDevices(enableCamera, enableMic)
                 + deviceHint);
+    }
+
+    /**
+     * Java Sound 音频兜底启动：
+     * <ul>
+     *   <li>需要录音时：用 Java Sound 打开系统录音端点写 16 kHz 单声道 WAV；</li>
+     *   <li>同时需要画面时：FFmpeg 只录视频（屏幕 / 摄像头），不带音轨；</li>
+     *   <li>如果视频也起不来，就退化为纯音频录音会话。</li>
+     * </ul>
+     *
+     * @return 成功返回会话；Java Sound 不可用返回 null（由调用方继续抛出原错误）
+     */
+    private RecordingSession tryStartWithJavaAudio(String title, boolean enableCamera,
+                                                   boolean includeScreenShare,
+                                                   Consumer<String> logSink) {
+        if (!AppConfig.hasMicConfigured() || !JavaSoundRecorder.isAvailable()) {
+            return null;
+        }
+        log(logSink, "[降级] FFmpeg 无法提供音频输入，尝试 Java Sound 录音兜底…");
+        Path audioFile;
+        try {
+            audioFile = buildOutputPath(AppConfig.audioDir(), title, ".wav");
+        } catch (IOException e) {
+            log(logSink, "[降级] Java Sound 兜底：无法生成音频文件路径：" + e.getMessage());
+            return null;
+        }
+        Path videoFile = null;
+        CaptureMode mode = CaptureMode.MIC_ONLY;
+        Process process = null;
+        List<String> command = List.of();
+        boolean screenCaptured = false;
+
+        boolean wantVideo = enableCamera || includeScreenShare;
+        if (wantVideo) {
+            // 视频尝试顺序：屏幕+摄像头画中画 → 仅摄像头 → 仅屏幕
+            java.util.List<Object[]> attempts = new ArrayList<>();
+            if (enableCamera && includeScreenShare) {
+                attempts.add(new Object[]{CaptureMode.CAMERA_ONLY, true});
+            }
+            if (enableCamera) {
+                attempts.add(new Object[]{CaptureMode.CAMERA_ONLY, false});
+            }
+            if (includeScreenShare) {
+                attempts.add(new Object[]{CaptureMode.SCREEN_ONLY, true});
+            }
+            for (Object[] attempt : attempts) {
+                CaptureMode videoMode = (CaptureMode) attempt[0];
+                boolean withScreen = (Boolean) attempt[1];
+                try {
+                    Path candidateVideo = buildOutputPath(AppConfig.videoDir(), title, ".mp4");
+                    RecordingSession base = tryStart(videoMode, title, candidateVideo, audioFile,
+                            AppConfig.audioInputFormat(), withScreen, logSink);
+                    process = base.process;
+                    command = base.command;
+                    videoFile = candidateVideo;
+                    mode = videoMode;
+                    screenCaptured = withScreen;
+                    break;
+                } catch (IOException e) {
+                    log(logSink, "[降级] Java Sound 兜底：视频(" + videoMode
+                            + (withScreen ? "+屏幕" : "") + ")启动失败："
+                            + firstLine(e.getMessage()));
+                }
+            }
+        }
+
+        JavaSoundRecorder recorder = new JavaSoundRecorder();
+        if (!recorder.start(audioFile, logSink)) {
+            if (process != null) {
+                log(logSink, "[降级] Java Sound 录音启动失败，保留仅视频录制");
+                return new RecordingSession(title, videoFile, audioFile, mode,
+                        screenCaptured, process, command, null);
+            }
+            return null;
+        }
+        log(logSink, "[降级] 已启用 Java Sound 麦克风录音（" + recorder.getDeviceName() + "）");
+        return new RecordingSession(title, videoFile, audioFile, mode,
+                screenCaptured, process, command, recorder);
     }
 
     /**
@@ -1136,59 +1288,130 @@ public class FfmpegService {
         }
 
         Process process = session.process;
-        if (!process.isAlive()) {
-            activeProcesses.remove(process);
-            ProcessCleanup.untrack(process);
-            return "录制进程已结束。\n" + session.summary();
+        if (process != null) {
+            if (process.isAlive()) {
+                // 1) 写入 q 触发优雅退出（FFmpeg 会写完 MP4 moov / WAV header）。
+                //    使用原子标记避免退出流程并发重复写入或提前关流。
+                OutputStream stdin = process.getOutputStream();
+                if (session.stopRequested.compareAndSet(false, true)) {
+                    try {
+                        stdin.write('q');
+                        stdin.write('\n');
+                        stdin.flush();
+                    } catch (IOException e) {
+                        System.err.println("[FfmpegService] 发送停止指令失败：" + e.getMessage());
+                    }
+                }
+
+                // 2) 等待退出（优先优雅，超时才强杀并等待句柄释放）
+                int waitSec = Math.max(1, gracefulTimeoutSeconds);
+                try {
+                    if (!process.waitFor(waitSec, TimeUnit.SECONDS)) {
+                        System.err.println("[FfmpegService] 优雅停止超时，强制结束进程");
+                        ProcessCleanup.terminate(process, 2000, 2000);
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    ProcessCleanup.terminateNow(process, 1500);
+                } finally {
+                    activeProcesses.remove(process);
+                    ProcessCleanup.untrack(process);
+                }
+
+                // 3) 进程退出后才关闭输入流
+                if (!process.isAlive()) {
+                    try {
+                        stdin.close();
+                    } catch (IOException ignored) {
+                        // 进程已结束，关流失败无关紧要
+                    }
+                }
+            } else {
+                activeProcesses.remove(process);
+                ProcessCleanup.untrack(process);
+            }
         }
 
-        // 1) 写入 q 触发优雅退出（FFmpeg 会写完 MP4 moov / WAV header）。
-        //    使用原子标记避免退出流程并发重复写入或提前关流。
-        OutputStream stdin = process.getOutputStream();
-        if (session.stopRequested.compareAndSet(false, true)) {
+        // 4) Java Sound 兜底录音：停止并等待 WAV 头回填（最多 3 秒）
+        if (session.audioRecorder != null) {
             try {
-                stdin.write('q');
-                stdin.write('\n');
-                stdin.flush();
-            } catch (IOException e) {
-                System.err.println("[FfmpegService] 发送停止指令失败：" + e.getMessage());
+                session.audioRecorder.stop();
+            } catch (Exception ignored) {
             }
         }
 
-        // 2) 等待退出（优先优雅，超时才强杀并等待句柄释放）
-        int waitSec = Math.max(1, gracefulTimeoutSeconds);
-        try {
-            if (!process.waitFor(waitSec, TimeUnit.SECONDS)) {
-                System.err.println("[FfmpegService] 优雅停止超时，强制结束进程");
-                ProcessCleanup.terminate(process, 2000, 2000);
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            ProcessCleanup.terminateNow(process, 1500);
-        } finally {
-            activeProcesses.remove(process);
-            ProcessCleanup.untrack(process);
-        }
-
-        // 3) 进程退出后才关闭输入流
-        if (!process.isAlive()) {
-            try {
-                stdin.close();
-            } catch (IOException ignored) {
-                // 进程已结束，关流失败无关紧要
-            }
+        // 5) FFmpeg 只录了无音轨视频而 WAV 有内容：尝试把音频混流进 MP4，
+        //    让播放器能直接听到声音；失败不影响 WAV 与后续转写。
+        if (session.audioRecorder != null && session.hasVideo() && session.hasAudio()) {
+            muxAudioIntoVideo(session.videoPath, session.audioPath);
         }
 
         return session.summary();
+    }
+
+    /** 把 WAV 混流进 MP4（视频流直接拷贝，音频转 AAC）。失败仅清理临时文件。 */
+    private void muxAudioIntoVideo(Path video, Path audio) {
+        if (video == null || audio == null || !Files.exists(video) || !Files.exists(audio)) {
+            return;
+        }
+        Path temp = video.resolveSibling(video.getFileName().toString()
+                .replaceAll("\\.mp4$", "") + ".mux.mp4");
+        Process p = null;
+        try {
+            List<String> cmd = List.of(
+                    AppConfig.ffmpegPath(), "-hide_banner", "-loglevel", "error", "-y",
+                    "-i", AppConfig.toFfmpegPath(video),
+                    "-i", AppConfig.toFfmpegPath(audio),
+                    "-map", "0:v:0", "-map", "1:a:0",
+                    "-c:v", "copy",
+                    "-af", AUDIO_ENHANCE_FILTER,
+                    "-c:a", "aac", "-b:a", "128k",
+                    "-shortest",
+                    "-movflags", "+faststart",
+                    AppConfig.toFfmpegPath(temp));
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            pb.redirectErrorStream(true);
+            p = ProcessCleanup.track(pb.start());
+            p.getInputStream().readAllBytes();
+            boolean finished = p.waitFor(30, TimeUnit.SECONDS);
+            if (!finished) {
+                ProcessCleanup.terminateNow(p, 1500);
+                Files.deleteIfExists(temp);
+                return;
+            }
+            if (p.exitValue() == 0 && Files.exists(temp) && Files.size(temp) > 1024) {
+                Files.move(temp, video, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            } else {
+                Files.deleteIfExists(temp);
+            }
+        } catch (Exception e) {
+            try {
+                Files.deleteIfExists(temp);
+            } catch (Exception ignored) {
+            }
+        } finally {
+            if (p != null) {
+                ProcessCleanup.untrack(p);
+            }
+        }
     }
 
     /**
      * 结束会议时的强制清理（不保证文件完整，仅兜底）。
      */
     public void abort(RecordingSession session) {
-        if (session != null) {
+        if (session == null) {
+            return;
+        }
+        if (session.process != null) {
             activeProcesses.remove(session.process);
             ProcessCleanup.terminateNow(session.process, 2000);
+        }
+        if (session.audioRecorder != null) {
+            try {
+                session.audioRecorder.stop();
+            } catch (Exception ignored) {
+            }
         }
     }
 

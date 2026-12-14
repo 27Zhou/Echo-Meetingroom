@@ -95,10 +95,15 @@ public final class ProcessCleanup {
                     } catch (Exception ignored) {
                     }
                 }
-                closeStreamsQuietly(process);
+                // 必须先强杀、等进程退出，再关闭流：
+                // 若在进程还活着时 close 它的输入流，而另一线程正阻塞在 readLine() 上，
+                // Windows 管道上的 close 会一直等到读线程返回；进程没死就读线程永远不返回 → 死锁。
                 process.destroyForcibly();
                 if (forceWaitMs > 0) {
                     waitQuietly(process, forceWaitMs);
+                }
+                if (!process.isAlive()) {
+                    closeStreamsQuietly(process);
                 }
             } else {
                 for (ProcessHandle child : descendants) {

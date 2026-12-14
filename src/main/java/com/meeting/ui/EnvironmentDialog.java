@@ -98,8 +98,16 @@ public final class EnvironmentDialog {
                     }
                 };
                 task.setOnSucceeded(ev -> {
-                    info.appendText("\n【测试麦克风】\n" + task.getValue() + "\n");
-                    tip.setText("麦克风测试完成");
+                    String result = task.getValue();
+                    info.appendText("\n【测试麦克风】\n" + result + "\n");
+                    // 追加到长文本末尾后滚动到末尾，否则结果藏在视野外
+                    info.positionCaret(info.getLength());
+                    info.setScrollTop(Double.MAX_VALUE);
+                    String level = result.lines()
+                            .filter(l -> l.contains("检测到声音") || l.contains("基本静音")
+                                    || l.startsWith("测试失败"))
+                            .findFirst().orElse("完成，详情见上方文本末尾");
+                    tip.setText("麦克风自检：" + level);
                 });
                 task.setOnFailed(ev -> tip.setText("麦克风测试失败：" + task.getException()));
                 Thread t = new Thread(task, "mic-self-test");

@@ -1731,6 +1731,7 @@ public class MeetingRoomView extends BorderPane {
         this.lastAudioPath = s.getAudioPath();
 
         refreshControlBarVisuals();
+        recordBadge.setText("● 录制中 00:00");
         recordBadge.setStyle(recordBadgeStyle(true));
 
         String modeText = switch (s.getMode()) {
@@ -1750,7 +1751,7 @@ public class MeetingRoomView extends BorderPane {
             };
         }
         if (s.isAudioFallback()) {
-            modeText += "（音频：Java Sound 兜底，FFmpeg 未检测到可用麦克风）";
+            modeText += "（音频：Java Sound 兼容模式）";
         }
         appendChat("系统", "录制中（" + modeText + "）");
         if (micOn && !s.isAudioFallback() && s.getMode() != FfmpegService.CaptureMode.CAMERA_AND_MIC

@@ -4,6 +4,7 @@ import com.meeting.config.AppConfig;
 import com.meeting.model.User;
 import com.meeting.service.ProcessCleanup;
 import com.meeting.ui.DashboardView;
+import com.meeting.ui.DialogUtil;
 import com.meeting.ui.LoginView;
 import com.meeting.ui.MeetingRoomView;
 import javafx.application.Application;
@@ -72,20 +73,18 @@ public class MainApp extends Application {
         AppConfig.ensureDataDirs();
         try {
             if (!acquireInstanceLock()) {
-                Alert alert = new Alert(Alert.AlertType.INFORMATION);
-                alert.setTitle("EchoMeetingRoom 已运行");
-                alert.setHeaderText("检测到已有应用实例");
-                alert.setContentText("为避免摄像头、麦克风和录制文件冲突，请先关闭已打开的窗口。");
-                alert.showAndWait();
+                DialogUtil.alert(stage, Alert.AlertType.INFORMATION,
+                        "EchoMeetingRoom 已运行",
+                        "检测到已有应用实例",
+                        "为避免摄像头、麦克风和录制文件冲突，请先关闭已打开的窗口。");
                 Platform.exit();
                 return;
             }
         } catch (IOException e) {
-            Alert alert = new Alert(Alert.AlertType.ERROR);
-            alert.setTitle("应用启动失败");
-            alert.setHeaderText("无法锁定应用数据目录");
-            alert.setContentText(e.getMessage());
-            alert.showAndWait();
+            DialogUtil.alert(stage, Alert.AlertType.ERROR,
+                    "应用启动失败",
+                    "无法锁定应用数据目录",
+                    e.getMessage());
             Platform.exit();
             return;
         }

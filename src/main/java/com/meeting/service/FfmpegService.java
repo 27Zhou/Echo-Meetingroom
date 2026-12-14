@@ -241,6 +241,88 @@ public class FfmpegService {
         }
     }
 
+    /* ==================== 设备探测（供界面提示 / 环境诊断） ==================== */
+
+    /**
+     * 设备探测结果。
+     *
+     * @param videoDevices    可用的视频设备名
+     * @param audioDevices    可用的音频设备名
+     * @param unusableDevices 枚举到但 FFmpeg 判定无可用媒体类型的设备
+     * @param detected        是否成功执行了设备枚举（FFmpeg 不可用时为 false）
+     */
+    public record DeviceProbe(List<String> videoDevices, List<String> audioDevices,
+                              List<String> unusableDevices, boolean detected) {
+        public boolean hasVideo() {
+            return !videoDevices.isEmpty();
+        }
+
+        public boolean hasAudio() {
+            return !audioDevices.isEmpty();
+        }
+    }
+
+    /** 执行一次设备枚举并解析结果（可能耗时 1~2 秒，调用方应在后台线程使用）。 */
+    public DeviceProbe probeDevices() {
+        return parseDeviceProbe(listDevices());
+    }
+
+    /**
+     * 解析 {@code ffmpeg -list_devices} 的输出。
+     * <p>
+     * 兼容两种格式：
+     * <ul>
+     *   <li>旧版：{@code "name" (video)} / {@code "name" (audio)}；</li>
+     *   <li>新版（FFmpeg 8+）：{@code "name" (video, audio)} / {@code "name" (none)}。</li>
+     * </ul>
+     */
+    public static DeviceProbe parseDeviceProbe(String output) {
+        List<String> video = new ArrayList<>();
+        List<String> audio = new ArrayList<>();
+        List<String> unusable = new ArrayList<>();
+        if (output == null || output.isBlank() || output.startsWith("执行失败")) {
+            return new DeviceProbe(video, audio, unusable, false);
+        }
+        String lowerAll = output.toLowerCase(java.util.Locale.ROOT);
+        boolean detected = lowerAll.contains("could not enumerate")
+                || lowerAll.contains("alternative name")
+                || lowerAll.contains("directshow")
+                || lowerAll.contains("error opening input file dummy")
+                || lowerAll.contains("capture device");
+
+        java.util.regex.Pattern pat = java.util.regex.Pattern
+                .compile("\"([^\"]+)\"\\s*\\(([^)]*)\\)");
+        for (String line : output.split("\\R")) {
+            if (line.contains("Alternative name")) {
+                continue;
+            }
+            java.util.regex.Matcher m = pat.matcher(line);
+            if (!m.find()) {
+                continue;
+            }
+            String name = m.group(1).trim();
+            String tags = m.group(2).toLowerCase(java.util.Locale.ROOT);
+            if (name.isEmpty()) {
+                continue;
+            }
+            boolean isVideo = tags.contains("video");
+            boolean isAudio = tags.contains("audio");
+            if (isVideo && !video.contains(name)) {
+                video.add(name);
+            }
+            if (isAudio && !audio.contains(name)) {
+                audio.add(name);
+            }
+            if (!isVideo && !isAudio && !unusable.contains(name)) {
+                unusable.add(name);
+            }
+        }
+        if (!video.isEmpty() || !audio.isEmpty() || !unusable.isEmpty()) {
+            detected = true;
+        }
+        return new DeviceProbe(video, audio, unusable, detected);
+    }
+
     /* ==================== 录制 ==================== */
 
     /**
@@ -351,7 +433,32 @@ public class FfmpegService {
         }
         throw new IOException("录制启动失败。\n"
                 + (lastError == null ? "" : firstLine(lastError.getMessage()))
+                + diagnoseDevices(enableCamera, enableMic)
                 + deviceHint);
+    }
+
+    /**
+     * 启动失败后的轻量诊断：尤其是「本机根本没有音频设备」这种最常见、也最容易误判的情况。
+     * <p>
+     * 只做一次设备枚举 + 关键字匹配，失败时返回空串，保证诊断本身不会再抛异常。
+     */
+    private String diagnoseDevices(boolean enableCamera, boolean enableMic) {
+        StringBuilder sb = new StringBuilder();
+        String out = listDevices();
+        String lower = out == null ? "" : out.toLowerCase(java.util.Locale.ROOT);
+
+        boolean noAudio = lower.contains("could not enumerate audio only devices")
+                || !lower.contains("(audio)");
+        if (enableMic && noAudio) {
+            sb.append("\n\n【诊断】本机没有可用的音频采集设备（DirectShow 音频设备数为 0）。")
+              .append("\n  → 请插入 USB 麦克风/耳机，或安装/修复声卡驱动（如 Realtek High Definition Audio）。")
+              .append("\n  → 暂时没有麦克风时：先点「共享屏幕」，再开始录制，即可只录屏幕。");
+        }
+        if (enableCamera && lower.contains("unable to bindtoobject")) {
+            sb.append("\n\n【诊断】摄像头能枚举到但绑定失败（可能被其它程序占用，或驱动/物理开关限制）。")
+              .append("\n  → 关闭可能占用摄像头的程序（微信/QQ/OBS/浏览器标签页），并检查机身摄像头开关。");
+        }
+        return sb.toString();
     }
 
     /**
@@ -535,7 +642,7 @@ public class FfmpegService {
             return null;
         }
         java.util.regex.Pattern devPat = java.util.regex.Pattern
-                .compile("\"([^\"]+)\"\\s*\\(" + kind + "\\)");
+                .compile("\"([^\"]+)\"\\s*\\(([^)]*)\\)");
         java.util.regex.Pattern altPat = java.util.regex.Pattern
                 .compile("Alternative name\\s+\"([^\"]+)\"");
         String[] lines = output.split("\\R");
@@ -545,6 +652,10 @@ public class FfmpegService {
         for (int i = 0; i < lines.length; i++) {
             java.util.regex.Matcher m = devPat.matcher(lines[i]);
             if (!m.find()) {
+                continue;
+            }
+            String tags = m.group(2).toLowerCase(java.util.Locale.ROOT);
+            if (!tags.contains(kind)) {
                 continue;
             }
             String name = m.group(1).trim();

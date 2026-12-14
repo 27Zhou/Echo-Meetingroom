@@ -1,6 +1,7 @@
 package com.meeting.ui;
 
 import com.meeting.config.AppConfig;
+import com.meeting.dao.DbUtil;
 import com.meeting.dao.UserDao;
 import com.meeting.model.User;
 import javafx.application.Platform;
@@ -41,6 +42,9 @@ public class LoginView extends HBox {
 
     /** 关闭整个应用程序的回调（由 MainApp 注入）。 */
     private Runnable onQuit;
+
+    /** 左侧品牌区的数据库状态提示（登录前即可看到连接情况）。 */
+    private final Label dbStatus = new Label("正在检测数据库连接…");
 
     /* 登录表单 */
     private final TextField loginUsername = new TextField();
@@ -97,6 +101,7 @@ public class LoginView extends HBox {
         HBox.setHgrow(getChildren().get(0), Priority.NEVER);
         HBox.setHgrow(getChildren().get(1), Priority.ALWAYS);
 
+        checkDatabaseAsync();
     }
 
     /**
@@ -140,6 +145,19 @@ public class LoginView extends HBox {
             }
         });
 
+        Button diagBtn = new Button("环境诊断");
+        diagBtn.getStyleClass().add("btn-quit-brand");
+        diagBtn.setTooltip(new Tooltip("检查数据库、FFmpeg、Whisper、摄像头/麦克风是否就绪"));
+        diagBtn.setOnAction(e -> EnvironmentDialog.show(
+                getScene() == null ? null : getScene().getWindow()));
+
+        HBox actions = new HBox(8, diagBtn, quitBtn);
+        actions.setAlignment(Pos.CENTER_LEFT);
+
+        dbStatus.setStyle("-fx-text-fill: rgba(255,255,255,0.88); -fx-font-size: 11.5px;");
+        dbStatus.setWrapText(true);
+        dbStatus.setMaxWidth(270);
+
         Separator sp = new Separator();
         sp.setMaxWidth(64);
         sp.setStyle("-fx-background-color: rgba(255,255,255,0.55);");
@@ -147,7 +165,7 @@ public class LoginView extends HBox {
         Region spacer = new Region();
         VBox.setVgrow(spacer, Priority.ALWAYS);
 
-        VBox box = new VBox(12, title, slogan, sp, highlights, spacer, version, quitBtn);
+        VBox box = new VBox(12, title, slogan, sp, highlights, spacer, dbStatus, version, actions);
         box.setAlignment(Pos.CENTER_LEFT);
         box.setPadding(new Insets(48, 36, 36, 36));
         box.setPrefWidth(330);
@@ -387,6 +405,14 @@ public class LoginView extends HBox {
             setMessage(regMessage, "密码至少 6 位。", false);
             return;
         }
+        if (pwd1.length() > 100) {
+            setMessage(regMessage, "密码最多 100 位。", false);
+            return;
+        }
+        if (contact.length() > 100) {
+            setMessage(regMessage, "联系方式最多 100 个字符。", false);
+            return;
+        }
         if (!pwd1.equals(pwd2)) {
             setMessage(regMessage, "两次输入的密码不一致。", false);
             return;
@@ -439,6 +465,39 @@ public class LoginView extends HBox {
     /* =========================================================
      *  小工具
      * ========================================================= */
+
+    /** 后台检测数据库连接，更新左侧品牌区状态（成功绿色 / 失败红色）。 */
+    private void checkDatabaseAsync() {
+        Task<String> task = new Task<>() {
+            @Override
+            protected String call() {
+                return DbUtil.statusMessage();
+            }
+        };
+        task.setOnSucceeded(e -> {
+            String msg = task.getValue();
+            boolean ok = msg != null && !msg.startsWith("数据库连接失败");
+            String shortMsg;
+            if (ok) {
+                String[] parts = msg.split(" · ");
+                shortMsg = "● " + parts[0] + (parts.length > 1 ? " · " + parts[1] : "");
+            } else {
+                shortMsg = "● 数据库连接失败 · 点击「环境诊断」查看原因";
+            }
+            dbStatus.setText(shortMsg);
+            dbStatus.setTooltip(new Tooltip(msg));
+            dbStatus.setStyle(ok
+                    ? "-fx-text-fill: #b6f0c0; -fx-font-size: 11.5px;"
+                    : "-fx-text-fill: #ffd0cc; -fx-font-size: 11.5px;");
+        });
+        task.setOnFailed(e -> {
+            dbStatus.setText("● 数据库状态未知 · 点击「环境诊断」查看原因");
+            dbStatus.setStyle("-fx-text-fill: #ffd0cc; -fx-font-size: 11.5px;");
+        });
+        Thread t = new Thread(task, "db-status-check");
+        t.setDaemon(true);
+        t.start();
+    }
 
     private void runInBackground(Task<?> task) {
         Thread t = new Thread(task, "login-task");

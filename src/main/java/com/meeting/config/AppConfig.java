@@ -1,7 +1,11 @@
 package com.meeting.config;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
 
 /**
  * 全局配置中心（第一天：全部硬编码 + 环境变量覆盖，零配置框架）。
@@ -93,16 +97,20 @@ public final class AppConfig {
 
     /**
      * ffmpeg 可执行文件路径。
-     * 优先使用 tools/ffmpeg 下的本地副本（便于离线答辩），否则走系统 PATH。
+     * <p>
+     * 查找顺序：环境变量 {@code ECHO_FFMPEG} → 工作目录 / 项目根 / 上层目录里的
+     * {@code tools/ffmpeg/ffmpeg.exe} → 系统 PATH 里的 {@code ffmpeg}。
+     * <p>
+     * 不能只按 {@code user.dir} 找 {@code tools/ffmpeg}：从 IDE 启动、或从别的目录启动时
+     * 工作目录不是项目根，会掉到 PATH 兜底，然后报
+     * {@code Cannot run program "ffmpeg": CreateProcess error=2}。
      */
     public static String ffmpegPath() {
         String configured = System.getenv("ECHO_FFMPEG");
         if (configured != null && !configured.isBlank()) {
             return configured;
         }
-        Path bundled = Paths.get("tools", "ffmpeg", isWindows() ? "ffmpeg.exe" : "ffmpeg")
-                .toAbsolutePath().normalize();
-        return java.nio.file.Files.isExecutable(bundled) ? bundled.toString() : "ffmpeg";
+        return resolveTool("ffmpeg");
     }
 
     /** ffprobe 路径，与 ffmpeg 同规则。 */
@@ -111,9 +119,87 @@ public final class AppConfig {
         if (configured != null && !configured.isBlank()) {
             return configured;
         }
-        Path bundled = Paths.get("tools", "ffmpeg", isWindows() ? "ffprobe.exe" : "ffprobe")
-                .toAbsolutePath().normalize();
-        return java.nio.file.Files.isExecutable(bundled) ? bundled.toString() : "ffprobe";
+        return resolveTool("ffprobe");
+    }
+
+    /** 在候选根目录下找 {@code tools/ffmpeg/<name>[.exe]}；都没有则返回裸命令名（走 PATH）。 */
+    private static String resolveTool(String baseName) {
+        String exeName = isWindows() ? baseName + ".exe" : baseName;
+        for (Path root : candidateRoots()) {
+            Path candidate = root.resolve("tools").resolve("ffmpeg").resolve(exeName);
+            if (Files.isExecutable(candidate)) {
+                return candidate.toString();
+            }
+        }
+        return baseName;
+    }
+
+    /**
+     * 候选项目根目录：当前工作目录往上 4 级 + class 文件所在目录往上 4 级。
+     * <p>
+     * IDE 里跑时 class 在 {@code target/classes}，往上两级正好是项目根。
+     */
+    private static List<Path> candidateRoots() {
+        List<Path> seeds = new ArrayList<>();
+        seeds.add(Paths.get("").toAbsolutePath());
+        Path codeBase = codeBaseDir();
+        if (codeBase != null) {
+            seeds.add(codeBase);
+        }
+
+        LinkedHashSet<Path> roots = new LinkedHashSet<>();
+        for (Path seed : seeds) {
+            Path p = seed;
+            for (int depth = 0; depth < 4 && p != null; depth++) {
+                roots.add(p);
+                p = p.getParent();
+            }
+        }
+        return new ArrayList<>(roots);
+    }
+
+    /** 当前 class 所在目录（{@code target/classes}，或 jar 所在目录）；取不到返回 null。 */
+    private static Path codeBaseDir() {
+        try {
+            java.net.URL url = AppConfig.class.getProtectionDomain().getCodeSource().getLocation();
+            if (url == null) {
+                return null;
+            }
+            Path p = Paths.get(url.toURI());
+            return Files.isDirectory(p) ? p : p.getParent();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /* ==================== 原生程序路径 ==================== */
+
+    /** 项目根目录（mvn javafx:run / 启动脚本运行时即当前工作目录）。 */
+    public static Path projectRoot() {
+        return Paths.get("").toAbsolutePath().normalize();
+    }
+
+    /**
+     * 传给原生程序（whisper.cpp 等）的路径：能相对项目根就给相对路径。
+     * <p>
+     * whisper.cpp 的 Windows 构建拿到含中文的绝对路径会直接崩溃（0xC0000409：
+     * 打完 “loading model from ...” 就无输出退出），改成相对路径即可正常推理；
+     * 跨盘符等无法相对化的场景仍回退绝对路径。
+     */
+    public static String cliPath(Path path) {
+        if (path == null) {
+            return "";
+        }
+        Path abs = path.toAbsolutePath().normalize();
+        try {
+            Path rel = projectRoot().relativize(abs);
+            if (!rel.isAbsolute() && !rel.startsWith("..")) {
+                return rel.toString();
+            }
+        } catch (IllegalArgumentException ignored) {
+            // 跨盘符无法相对化，退回绝对路径
+        }
+        return abs.toString();
     }
 
     /* ==================== 采集设备（摄像头 / 麦克风） ==================== */

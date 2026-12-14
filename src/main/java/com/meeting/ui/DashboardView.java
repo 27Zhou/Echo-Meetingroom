@@ -140,8 +140,14 @@ public class DashboardView extends BorderPane {
             }
         });
 
+        Button diagBtn = new Button("环境诊断");
+        diagBtn.getStyleClass().add("btn-header-outline");
+        diagBtn.setTooltip(new Tooltip("检查数据库、FFmpeg、Whisper 与采集设备是否就绪"));
+        diagBtn.setOnAction(e -> EnvironmentDialog.show(
+                getScene() == null ? null : getScene().getWindow()));
+
         HBox bar = new HBox(12, brand, spacer, typeBadge, userInfo,
-                rechargeBtn, logoutBtn, quitBtn);
+                rechargeBtn, diagBtn, logoutBtn, quitBtn);
         bar.setAlignment(Pos.CENTER_LEFT);
         bar.setPadding(new Insets(12, 20, 12, 20));
         bar.setStyle("-fx-background-color: white;"
@@ -349,7 +355,7 @@ public class DashboardView extends BorderPane {
         ButtonType okType = new ButtonType("开启会议", ButtonBar.ButtonData.OK_DONE);
         dialog.getDialogPane().getButtonTypes().addAll(okType, ButtonType.CANCEL);
 
-        Optional<ButtonType> result = dialog.showAndWait();
+        Optional<ButtonType> result = showOnTop(dialog);
         if (result.isEmpty() || result.get() != okType) {
             return;
         }
@@ -357,6 +363,10 @@ public class DashboardView extends BorderPane {
         String title = titleField.getText() == null ? "" : titleField.getText().trim();
         if (title.isEmpty()) {
             title = "未命名会议";
+        }
+        if (title.length() > 200) {
+            showPlaceholder("会议主题过长", "会议主题最多 200 个字符，当前 " + title.length() + " 个。");
+            return;
         }
         int minutes = durationBox.getValue() == null ? 15 : durationBox.getValue();
         enterMeetingRoom(title, minutes);
@@ -383,25 +393,51 @@ public class DashboardView extends BorderPane {
         durationBox.setPrefHeight(36);
         durationBox.setMaxWidth(Double.MAX_VALUE);
 
+        Label note = new Label("提示：当前为单机演示版本，不会建立网络连接；将按上方主题在本机进入会议室。");
+        note.setStyle("-fx-text-fill: #9aa0b4; -fx-font-size: 11px;");
+        note.setWrapText(true);
+        note.setMaxWidth(360);
+
         VBox box = new VBox(10,
                 new Label("主持人 IP"), hostField,
                 new Label("端口"), portField,
                 new Label("会议主题"), titleField,
-                new Label("会议时长（分钟）"), durationBox);
+                new Label("会议时长（分钟）"), durationBox,
+                note);
         box.setPadding(new Insets(12, 4, 4, 4));
 
         dialog.getDialogPane().setContent(box);
         ButtonType okType = new ButtonType("加入会议", ButtonBar.ButtonData.OK_DONE);
         dialog.getDialogPane().getButtonTypes().addAll(okType, ButtonType.CANCEL);
 
-        Optional<ButtonType> result = dialog.showAndWait();
+        Optional<ButtonType> result = showOnTop(dialog);
         if (result.isEmpty() || result.get() != okType) {
+            return;
+        }
+
+        String host = hostField.getText() == null ? "" : hostField.getText().trim();
+        if (host.isEmpty()) {
+            showPlaceholder("无法加入会议", "主持人 IP 不能为空。");
+            return;
+        }
+        String portText = portField.getText() == null ? "" : portField.getText().trim();
+        try {
+            int port = Integer.parseInt(portText);
+            if (port < 1 || port > 65535) {
+                throw new NumberFormatException("out of range");
+            }
+        } catch (NumberFormatException ex) {
+            showPlaceholder("无法加入会议", "端口必须是 1~65535 之间的整数，当前输入：" + portText);
             return;
         }
 
         String title = titleField.getText() == null ? "" : titleField.getText().trim();
         if (title.isEmpty()) {
             title = "加入的会议";
+        }
+        if (title.length() > 200) {
+            showPlaceholder("会议主题过长", "会议主题最多 200 个字符，当前 " + title.length() + " 个。");
+            return;
         }
         int minutes = durationBox.getValue() == null ? 15 : durationBox.getValue();
         enterMeetingRoom(title, minutes);
@@ -426,7 +462,16 @@ public class DashboardView extends BorderPane {
         alert.setTitle(title);
         alert.setHeaderText(null);
         alert.setContentText(content);
-        alert.showAndWait();
+        showOnTop(alert);
+    }
+
+    /**
+     * 让对话框以主窗口为 owner 并置顶显示。
+     * <p>
+     * 不这样做的话，弹出框可能被其它程序窗口盖住，用户以为「点了没反应 / 卡死」。
+     */
+    private <T> Optional<T> showOnTop(Dialog<T> dialog) {
+        return DialogUtil.show(this, dialog);
     }
 
     /* =========================================================
@@ -475,11 +520,10 @@ public class DashboardView extends BorderPane {
         if (dialog.getDialogPane().lookupButton(ButtonType.CANCEL) instanceof Button b) {
             b.setText("关闭");
         }
-        dialog.showAndWait();
+        showOnTop(dialog);
     }
 
-    /** 单个套餐卡片；点击后走确认流程。 */
-    private Region buildPlanCard(String planName, int days, String price,
+    /** 单个套餐卡片；点击后走确认流程。 */    private Region buildPlanCard(String planName, int days, String price,
                                  String color, Dialog<ButtonType> dialog) {
         Label nameLabel = new Label(planName);
         nameLabel.setStyle("-fx-text-fill: white; -fx-font-size: 15px; -fx-font-weight: bold;");
@@ -531,7 +575,7 @@ public class DashboardView extends BorderPane {
                 ? "当前为永久管理员账号，此操作仅用于演示充值流程。\n\n"
                 : "套餐时长：" + days + " 天\n充值后到期时间：" + newEndText + "\n\n")
                 + "（模拟支付，不产生真实扣款）");
-        Optional<ButtonType> result = confirm.showAndWait();
+        Optional<ButtonType> result = showOnTop(confirm);
         if (result.isEmpty() || result.get() != ButtonType.OK) {
             return;
         }
@@ -555,7 +599,7 @@ public class DashboardView extends BorderPane {
                         : "到期时间：" + newEnd.get()
                           .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")) + "\n")
                         + "当前状态：" + currentUser.displayVipStatus());
-                ok.showAndWait();
+                showOnTop(ok);
             } else {
                 showPlaceholder("充值失败", "数据库中未找到该用户，请重新登录。");
             }

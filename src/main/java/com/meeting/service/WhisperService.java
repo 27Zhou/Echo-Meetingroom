@@ -236,19 +236,22 @@ public class WhisperService {
         try {
             List<String> cmd = new ArrayList<>();
             cmd.add(bin);
-            cmd.add("-m"); cmd.add(model.toString());
-            cmd.add("-f"); cmd.add(inputAudio.toAbsolutePath().toString());
+            cmd.add("-m"); cmd.add(AppConfig.cliPath(model));
+            cmd.add("-f"); cmd.add(AppConfig.cliPath(inputAudio));
             cmd.add("-oj");                       // 输出 JSON（含时间戳）
-            cmd.add("-of"); cmd.add(outBase.toString());
+            cmd.add("-of"); cmd.add(AppConfig.cliPath(outBase));
             cmd.add("-l"); cmd.add(orAuto(AppConfig.whisperLanguage()).toLowerCase());
             cmd.add("-np");                       // 静默额外打印，只产出 JSON 文件
 
             log(logSink, "[Whisper] 本地执行：" + String.join(" ", cmd));
             long start = System.currentTimeMillis();
 
-            ProcessBuilder pb = new ProcessBuilder(cmd)
-                    .redirectInput(AppConfig.nullInput())
-                    .redirectErrorStream(true);
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            // 固定工作目录为项目根：命令行里给的是相对路径（见 AppConfig.cliPath），
+            // 中文绝对路径会让 whisper.cpp 崩溃。
+            pb.directory(AppConfig.projectRoot().toFile());
+            pb.redirectInput(AppConfig.nullInput());
+            pb.redirectErrorStream(true);
             try {
                 p = ProcessCleanup.track(pb.start());
             } catch (IOException e) {

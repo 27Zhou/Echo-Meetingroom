@@ -12,11 +12,12 @@ EchoMeetingRoom 面向中小型团队/个人，提供「录制 → 转写 → �
 | 模块 | 说明 |
 | --- | --- |
 | 用户与会员 | 注册（普通/月/季/年可选）/ 登录 / 会员有效期 / 模拟充值写库 |
-| 在线会议与屏幕共享 | 本地会议房间、屏幕共享、摄像头预览 |
-| 录制与音频抽取 | FFmpeg 录制屏幕共享画面与摄像头画中画，并抽出 16 kHz 单声道 WAV |
+| 在线会议与屏幕共享 | 本地会议房间、屏幕共享、摄像头预览、会议号复制、倒计时 |
+| 录制与音频抽取 | FFmpeg 录制屏幕共享画面与摄像头画中画，并抽出 16 kHz 单声道 WAV；无麦克风时自动降级为仅录屏幕；FFmpeg 采集不到声卡时自动改用 Java Sound 录音兜底 |
 | 语音转写 | 本地 whisper.cpp + GGML Whisper 模型（离线推理，不调用云 API） |
-| 会议纪要 | 转写整理为结构化纪要，支持导出 |
-| 会议概要查询 | 按时间/标题/关键词检索历史会议与纪要 |
+| 会议纪要 | 转写整理为结构化纪要，自动落盘并支持重复导出覆盖更新 |
+| 会议概要查询 | 按时间/标题/关键词检索历史会议与纪要，支持重新转写、回看、删除与文件级清理 |
+| 环境诊断 | 一键检查数据库、FFmpeg、Whisper、摄像头/麦克风与数据目录 |
 
 > **设计原则：极简、轻量、零冗余依赖。**
 > 不引入 Spring Boot、MyBatis、JavaCV 等重型框架，所有功能用 JDK 自带能力 + 一个 JDBC 驱动完成。
@@ -29,10 +30,10 @@ EchoMeetingRoom 面向中小型团队/个人，提供「录制 → 转写 → �
 
 | 组件 | 最低版本 | 本项目实测版本 |
 | --- | --- | --- |
-| JDK | 17 | OpenJDK 17.0.21 |
-| Maven | 3.8 | 3.9.12 |
-| MySQL | 8.0 | MySQL 8.0.33 驱动 / MariaDB 11.8 服务端 |
-| FFmpeg | 5.0（第 2 天起需要） | 待安装 |
+| JDK | 17 | OpenJDK 17.0.21.1 |
+| Maven | 3.8 | 3.9.9 |
+| MySQL | 8.0 | MySQL 8.0.33 驱动 / MariaDB 11.8.10 服务端 |
+| FFmpeg | 5.0（第 2 天起需要） | 9.1 essentials |
 
 ### 2.2 环境自检（**先跑这三条再问问题**）
 
@@ -136,10 +137,10 @@ mvn javafx:run
 
 启动后应看到：
 
-1. 左侧蓝色品牌区显示「EchoMeetingRoom」与数据库连接状态；
+1. 左侧蓝色品牌区显示「EchoMeetingRoom」、数据库连接状态（绿色已连接 / 红色失败）与「环境诊断」按钮；
 2. 右侧「登录 / 注册」两个 Tab；
-3. 用 `admin / 123456` 登录 → 顶部出现用户信息、会员状态、「会员充值」与「退出登录」按钮；
-4. 中部有「在线会议与屏幕共享」「会议概要查询」两个功能 Tab（第 1 天为占位页）。
+3. 用 `admin / 123456` 登录 → 顶部出现用户信息、会员状态、「会员充值」「环境诊断」与「退出登录」按钮；
+4. 中部有「在线会议与屏幕共享」「会议概要查询」两个功能 Tab：前者含开启/加入会议、会员充值、历史纪要入口，后者支持关键字 + 时间范围检索、回看、重新转写、导出与删除。
 
 > 首次运行 Maven 需下载 JavaFX 依赖，约 50 MB，请耐心等待。
 
@@ -173,14 +174,27 @@ EchoMeetingRoom/
 │   │   ├── User.java             # 用户实体（含会员状态判定）
 │   │   └── Meeting.java          # 会议实体（时长计算、转写状态判定）
 │   ├── service/
-│   │   ├── FfmpegService.java    # FFmpeg 采集封装（摄像头+麦克风 → MP4 + WAV）
+│   │   ├── FfmpegService.java    # FFmpeg 采集封装（摄像头+麦克风 → MP4 + WAV）+ 设备探测
+│   │   ├── JavaSoundRecorder.java# FFmpeg 无音频设备时的麦克风录音兜底（16k 单声道 WAV）
 │   │   ├── MediaPlayerLauncher.java # 跨平台启动录像默认播放器
-│   │   └── WhisperService.java   # 使用本地 whisper.cpp 执行语音转写
+│   │   ├── WhisperService.java   # 使用本地 whisper.cpp 执行语音转写
+│   │   ├── Diagnostics.java      # 环境诊断与麦克风自检
+│   │   ├── SummaryStore.java     # 纪要文件命名 / 覆盖写入
+│   │   ├── MeetingFilter.java    # 会议时间范围筛选
+│   │   └── ProcessCleanup.java   # 子进程统一清理（防泄漏/防死锁）
 │   └── ui/
 │       ├── LoginView.java        # 登录 + 注册双 Tab（含用户类型/会员套餐）
 │       ├── DashboardView.java    # Zoom 风格主大厅（开会/加入/充值/纪要入口）
 │       ├── MeetingQueryView.java # 会议概要查询（检索 / 详情 / 回看 / 重新转写 / 导出）
-│       └── MeetingRoomView.java  # Zoom 风格会议室（倒计时/屏幕共享/录制/转写/聊天）
+│       ├── MeetingRoomView.java  # Zoom 风格会议室（倒计时/屏幕共享/录制/转写/聊天）
+│       ├── EnvironmentDialog.java# 环境诊断对话框
+│       └── DialogUtil.java       # 统一对话框（绑定主窗口、置顶）
+├── tests/                        # 独立测试套件（与 src 分离，129 条自动化用例）
+│   ├── 一键测试.bat
+│   ├── run-tests.ps1
+│   ├── TestRunner.java
+│   ├── assets/jfk.wav            # 真实语音转写样本
+│   └── legacy/                   # 早期冒烟脚本
 └── data/                         # 运行期产物（videos/audio/summaries，已忽略）
 ```
 
@@ -263,6 +277,36 @@ powershell -ExecutionPolicy Bypass -File .\setup-whisper.ps1
 若文件放在其他位置，可通过 `ECHO_WHISPER_BIN`、`ECHO_WHISPER_MODEL` 指定路径。
 `ECHO_WHISPER_LANGUAGE` 默认为 `zh`，设为空可让 Whisper 自动检测语言；
 设置 `ECHO_WHISPER_MODE=OFF` 可关闭转写。构建产物和模型位于 `tools/`，不会提交到 Git。
+
+### 5.5 界面增强（2026-12-14）
+
+- **环境诊断**：登录页 / 主界面顶栏的「环境诊断」按钮，一键检查数据库、FFmpeg 版本、Whisper、摄像头/麦克风与数据目录，可复制诊断信息。
+- **设备自动探测**：进入会议室后在后台枚举摄像头/麦克风；未检测到设备时自动关闭对应开关并在聊天区提示，避免「按钮亮着但一录就失败」；点击关闭的设备按钮会重新探测（支持热插拔）。
+- **Java Sound 音频兜底**：部分 Windows 机器声卡驱动没有注册 DirectShow 采集滤镜（FFmpeg 报 `Could not enumerate audio only devices`），但 Windows 录音端点可用。此时自动改用 Java Sound 录制 16 kHz 单声道 WAV（默认跟随 **Windows 默认录音设备**，可用 `ECHO_MIC_DEVICE` 指定设备名，如 `iKF-V11 Pro`），视频仍由 FFmpeg 录制，停止后自动把 WAV 混流成 AAC 音轨嵌入 MP4；转写直接使用这份 WAV。
+- **仅屏幕录制回退**：录制启动失败时弹窗给出具体原因与排查建议，并可一键「开启屏幕共享并重试」，自动降级为仅屏幕录制。
+- **对话框置顶**：所有提示/确认框统一绑定主窗口并置顶，不再被其它程序窗口挡住。
+- **导出覆盖**：同一会议重复「导出纪要」会覆盖已有 .md 文件，不再堆积大量带时间戳的重复文件。
+- **时间范围筛选**：会议概要查询支持 全部时间 / 今天 / 最近 7 天 / 最近 30 天。
+- **会议号复制**：点击会议室左上角会议 ID 可复制到剪贴板。
+- **输入校验**：会议主题 ≤ 200 字、密码 6~100 位、联系方式 ≤ 100 字符。
+
+### 5.6 自动化测试（`tests/`，与 `src/` 分离）
+
+测试套件独立放在仓库顶层 `tests/`，共 **129 条**自动化用例，覆盖：
+
+- 环境/配置/用户模型/数据库 DAO/会议生命周期/Whisper/屏幕采集/进程清理/编码注入并发
+- 新增功能（纪要覆盖、设备解析、诊断报告、时间筛选）
+- Java Sound 麦克风兜底（WAV 头与 16 kHz 格式、实际录制）
+- 真实语音转写（`tests/assets/jfk.wav`，识别关键词与耗时）
+
+```powershell
+# 在仓库根目录运行，跑完自动打开 HTML 报告
+powershell -ExecutionPolicy Bypass -File .\tests\run-tests.ps1 -Open
+
+# 或直接双击 tests\一键测试.bat
+```
+
+缺少数据库/FFmpeg/Whisper/桌面时，相关用例会自动 SKIP；通过 `ECHO_DB_URL` 等环境变量可指向其它数据库。报告输出在 `tests\报告\`（已被 `.gitignore` 忽略）。
 
 ---
 

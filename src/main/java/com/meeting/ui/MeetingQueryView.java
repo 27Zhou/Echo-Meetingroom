@@ -5,6 +5,8 @@ import com.meeting.dao.MeetingDao;
 import com.meeting.model.Meeting;
 import com.meeting.model.User;
 import com.meeting.service.MediaPlayerLauncher;
+import com.meeting.service.MeetingFilter;
+import com.meeting.service.SummaryStore;
 import com.meeting.service.WhisperService;
 import javafx.beans.property.SimpleStringProperty;
 import javafx.collections.FXCollections;
@@ -70,6 +72,37 @@ public class MeetingQueryView extends BorderPane {
 
     /* 顶部工具栏 */
     private final TextField keywordField = new TextField();
+    private final javafx.scene.control.ComboBox<TimeRange> timeRangeBox =
+            new javafx.scene.control.ComboBox<>();
+
+    /** 列表时间筛选范围。 */
+    private enum TimeRange {
+        ALL("全部时间"),
+        TODAY("今天"),
+        WEEK("最近 7 天"),
+        MONTH("最近 30 天");
+
+        private final String label;
+
+        TimeRange(String label) {
+            this.label = label;
+        }
+
+        /** 起始时间（含）；ALL 返回 null 表示不过滤。 */
+        LocalDateTime since() {
+            return switch (this) {
+                case ALL -> null;
+                case TODAY -> java.time.LocalDate.now().atStartOfDay();
+                case WEEK -> LocalDateTime.now().minusDays(7);
+                case MONTH -> LocalDateTime.now().minusDays(30);
+            };
+        }
+
+        @Override
+        public String toString() {
+            return label;
+        }
+    }
     private Button searchBtn;
     private Button showAllBtn;
     private Button refreshBtn;
@@ -128,13 +161,24 @@ public class MeetingQueryView extends BorderPane {
         searchBtn = toolbarButton("🔍 搜索", "btn-blue", this::doSearch);
         searchBtn.setTooltip(new Tooltip("按标题或纪要正文关键字筛选历史会议（回车快捷搜索）"));
 
+        timeRangeBox.getItems().setAll(TimeRange.values());
+        timeRangeBox.setValue(TimeRange.ALL);
+        timeRangeBox.setPrefHeight(32);
+        timeRangeBox.setPrefWidth(120);
+        timeRangeBox.setTooltip(new Tooltip("按会议开始时间筛选（开始时间为空时用创建时间）"));
+        timeRangeBox.valueProperty().addListener((obs, oldV, newV) -> reload(currentKeyword()));
+
         showAllBtn = toolbarButton("📋 显示全部", "btn-slate", () -> {
-            // 清掉关键字框，否则接着点「刷新」会按残留关键字重新过滤，
+            // 清掉关键字框与时间筛选，否则接着点「刷新」会按残留条件重新过滤，
             // 界面上看起来就像「刷新把列表清空了」
             keywordField.clear();
-            reload(null);
+            if (timeRangeBox.getValue() != TimeRange.ALL) {
+                timeRangeBox.setValue(TimeRange.ALL);   // 会触发监听器 reload
+            } else {
+                reload(null);
+            }
         });
-        showAllBtn.setTooltip(new Tooltip("清空关键字并显示全部可见会议记录"));
+        showAllBtn.setTooltip(new Tooltip("清空关键字与时间筛选，显示全部可见会议记录"));
 
         refreshBtn = toolbarButton("🔄 刷新", "btn-slate", () -> reload(currentKeyword()));
         refreshBtn.setTooltip(new Tooltip("重新从数据库拉取最新会议列表"));
@@ -156,7 +200,7 @@ public class MeetingQueryView extends BorderPane {
         Region spacer = new Region();
         HBox.setHgrow(spacer, Priority.ALWAYS);
 
-        HBox row1 = new HBox(8, keywordField, searchBtn, showAllBtn, refreshBtn,
+        HBox row1 = new HBox(8, keywordField, timeRangeBox, searchBtn, showAllBtn, refreshBtn,
                 spacer, busy, statusLabel);
         row1.setAlignment(Pos.CENTER_LEFT);
 
@@ -340,13 +384,15 @@ public class MeetingQueryView extends BorderPane {
 
         int userId = currentUser.getId();
         boolean admin = currentUser.isAdmin();
+        final TimeRange range = timeRangeBox.getValue() == null ? TimeRange.ALL : timeRangeBox.getValue();
 
         Task<List<Meeting>> task = new Task<>() {
             @Override
             protected List<Meeting> call() throws Exception {
                 // 管理员可见全部用户，普通 / VIP 仅自己
-                return reconcileMissingLocalPaths(
-                        meetingDao.searchByScope(userId, admin, keyword));
+                List<Meeting> found = meetingDao.searchByScope(userId, admin, keyword);
+                found = MeetingFilter.filterSince(found, range.since());
+                return reconcileMissingLocalPaths(found);
             }
         };
 
@@ -357,6 +403,7 @@ public class MeetingQueryView extends BorderPane {
 
             statusLabel.setText("共 " + list.size() + " 条记录"
                     + (keyword == null ? "" : "（关键字：" + keyword + "）")
+                    + (range == TimeRange.ALL ? "" : "（时间：" + range + "）")
                     + (admin ? " · 管理员可见全部" : ""));
 
             // 尽量保持原选中项
@@ -1032,14 +1079,13 @@ public class MeetingQueryView extends BorderPane {
         final int meetingId = m.getId();
         final String title = m.getTitle();
         final String text = m.getSummaryText();
+        final Path existing = toAbsolute(m.getSummaryFilePath());
 
         Task<Path> task = new Task<>() {
             @Override
             protected Path call() throws Exception {
-                Path out = writeSummaryFile(title, text);
-                if (out == null) {
-                    throw new IllegalStateException("无法写入 data/summaries 目录。");
-                }
+                // 同一会议已有纪要文件时直接覆盖，避免每次导出都多出一份带时间戳的文件
+                Path out = SummaryStore.write(AppConfig.summaryDir(), title, text, existing);
                 meetingDao.saveSummaryFile(meetingId, MeetingDao.relativize(out));
                 return out;
             }
@@ -1048,8 +1094,11 @@ public class MeetingQueryView extends BorderPane {
         task.setOnSucceeded(e -> {
             setWorking(false, null);
             Path out = task.getValue();
+            boolean overwritten = existing != null
+                    && out.toAbsolutePath().normalize().equals(existing.toAbsolutePath().normalize());
             showAlert(Alert.AlertType.INFORMATION, "导出成功",
-                    "纪要已保存为 Markdown 文件：\n\n" + out.toAbsolutePath());
+                    "纪要已" + (overwritten ? "更新（覆盖原文件）" : "保存为 Markdown 文件") + "：\n\n"
+                            + out.toAbsolutePath());
             reload(currentKeyword());
         });
 
@@ -1065,19 +1114,7 @@ public class MeetingQueryView extends BorderPane {
     /** 把纪要写入 data/summaries/*.md，返回文件路径（失败返回 null）。 */
     private Path writeSummaryFile(String title, String content) {
         try {
-            Path dir = AppConfig.summaryDir();
-            Files.createDirectories(dir);
-            String safe = (title == null ? "会议" : title)
-                    .replaceAll("[\\\\/:*?\"<>|\\s]+", "_");
-            if (safe.isBlank()) {
-                safe = "会议";
-            }
-            String fileName = safe + "_纪要_"
-                    + LocalDateTime.now().format(
-                            DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss")) + ".md";
-            Path out = dir.resolve(fileName);
-            Files.writeString(out, content, StandardCharsets.UTF_8);
-            return out;
+            return SummaryStore.write(AppConfig.summaryDir(), title, content, null);
         } catch (Exception e) {
             return null;
         }
@@ -1358,7 +1395,7 @@ public class MeetingQueryView extends BorderPane {
         a.setHeaderText(null);
         a.setContentText(content);
         a.getDialogPane().setPrefWidth(560);
-        a.showAndWait();
+        DialogUtil.show(this, a);
     }
 
     private boolean showConfirm(String title, String content) {
@@ -1370,7 +1407,7 @@ public class MeetingQueryView extends BorderPane {
         a.setHeaderText(null);
         a.setContentText(content);
         a.getDialogPane().setPrefWidth(560);
-        return a.showAndWait()
+        return DialogUtil.show(this, a)
                 .map(bt -> bt == javafx.scene.control.ButtonType.OK)
                 .orElse(false);
     }

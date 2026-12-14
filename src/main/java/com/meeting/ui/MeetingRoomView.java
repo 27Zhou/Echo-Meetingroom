@@ -5,8 +5,10 @@ import com.meeting.dao.MeetingDao;
 import com.meeting.model.User;
 import com.meeting.service.FfmpegCameraPreview;
 import com.meeting.service.FfmpegService;
+import com.meeting.service.JavaSoundRecorder;
 import com.meeting.service.MediaPlayerLauncher;
 import com.meeting.service.ScreenCapturer;
+import com.meeting.service.SummaryStore;
 import com.meeting.service.WhisperService;
 import javafx.animation.Animation;
 import javafx.animation.KeyFrame;
@@ -222,6 +224,16 @@ public class MeetingRoomView extends BorderPane {
     private boolean micOn = true;
     private boolean camOn = true;
 
+    /** 本次会议的会议号（进入会议室时生成，可点击复制）。 */
+    private final String meetingNumber = buildMeetingId();
+    private final Label meetingIdLabel = new Label();
+
+    /** 设备探测结果：是否存在可用摄像头/麦克风（探测失败时保持 true，避免误关）。 */
+    private volatile boolean cameraAvailable = true;
+    private volatile boolean micAvailable = true;
+    /** 录制失败后选了「开启屏幕共享并重试」：共享就绪后自动开始仅屏幕录制。 */
+    private volatile boolean pendingRecordAfterShare = false;
+
     /* ---------- 聊天 ---------- */
     private final TextArea chatArea = new TextArea();
     private final TextArea chatInput = new TextArea();
@@ -229,8 +241,12 @@ public class MeetingRoomView extends BorderPane {
     public MeetingRoomView(User currentUser, String meetingTitle,
                            int totalMinutes, Runnable onExit) {
         this.currentUser = currentUser;
-        this.meetingTitle = (meetingTitle == null || meetingTitle.isBlank())
+        String safeTitle = (meetingTitle == null || meetingTitle.isBlank())
                 ? "未命名会议" : meetingTitle.trim();
+        if (safeTitle.length() > 200) {
+            safeTitle = safeTitle.substring(0, 200);
+        }
+        this.meetingTitle = safeTitle;
         this.totalMinutes = Math.max(1, totalMinutes);
         this.onExit = onExit;
 
@@ -254,13 +270,126 @@ public class MeetingRoomView extends BorderPane {
             refreshControlBarVisuals();
         });
 
-        // 进入会议即开启摄像头预览（摄像头开关默认开启）
-        if (camOn) {
-            startCameraPreview();
-        }
+        // 进入会议后在后台探测摄像头/麦克风：没有设备就自动关闭并提示，
+        // 避免「按钮亮着、一录就失败」的体验；探测完成前不急着启动摄像头预览。
+        startDeviceProbe();
+    }
+
+    /**
+     * 后台探测本机摄像头/麦克风是否可用。
+     * <p>
+     * 仅在 FFmpeg 成功枚举设备时据此调整开关；探测失败（例如非 Windows 平台、
+     * FFmpeg 不可用）时保持原状，交给后续操作按原有错误提示处理。
+     */
+    private void startDeviceProbe() {
+        Thread t = new Thread(() -> {
+            FfmpegService.DeviceProbe probe;
+            try {
+                probe = ffmpegService.probeDevices();
+            } catch (Throwable ex) {
+                probe = null;
+            }
+            final FfmpegService.DeviceProbe p = probe;
+            Platform.runLater(() -> {
+                if (disposing) {
+                    return;
+                }
+                boolean hasVideo = p == null || !p.detected() || p.hasVideo();
+                boolean ffmpegAudio = p == null || !p.detected() || p.hasAudio();
+                // FFmpeg 看不到声卡时，Java Sound 仍可能访问系统录音端点（本机就是这样）
+                boolean javaAudio = !ffmpegAudio && AppConfig.hasMicConfigured()
+                        && JavaSoundRecorder.isAvailable();
+                boolean hasAudio = ffmpegAudio || javaAudio;
+                System.out.println("[设备探测] detected=" + (p != null && p.detected())
+                        + " video=" + hasVideo + " ffmpegAudio=" + ffmpegAudio
+                        + " javaAudio=" + javaAudio + " hasMicConfigured=" + AppConfig.hasMicConfigured()
+                        + " javaSoundAvailable=" + JavaSoundRecorder.isAvailable());
+                cameraAvailable = hasVideo;
+                micAvailable = hasAudio;
+                boolean changed = false;
+                if (!hasVideo && camOn) {
+                    camOn = false;
+                    changed = true;
+                    appendChatOnFxThread("系统", "未检测到可用摄像头设备，已自动关闭摄像头预览。");
+                }
+                if (!hasAudio && micOn) {
+                    micOn = false;
+                    changed = true;
+                    appendChatOnFxThread("系统", "未检测到可用麦克风设备，已自动静音。"
+                            + "可点击「共享屏幕」后开始录制，仅录制屏幕画面。");
+                }
+                if (javaAudio) {
+                    appendChatOnFxThread("系统",
+                            "FFmpeg 未检测到声卡采集设备，已启用 Java Sound 录音兜底，麦克风仍可用。");
+                }
+                if (!hasVideo && !hasAudio && p != null && p.detected()) {
+                    appendChatOnFxThread("系统", "当前没有可用的摄像头/麦克风："
+                            + "开启「共享屏幕」后即可仅录屏幕。");
+                }
+                if (changed) {
+                    updateCanvasPlaceholder();
+                }
+                refreshControlBarVisuals();
+                if (hasVideo && camOn) {
+                    startCameraPreview();
+                }
+            });
+        }, "device-probe");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /**
+     * 重新探测设备（由麦克风/摄像头按钮在“当前不可用”时触发，支持热插拔后重试）。
+     */
+    private void reprobeDevices(boolean wantVideo, boolean wantAudio) {
+        Thread t = new Thread(() -> {
+            FfmpegService.DeviceProbe probe;
+            try {
+                probe = ffmpegService.probeDevices();
+            } catch (Throwable ex) {
+                probe = null;
+            }
+            final FfmpegService.DeviceProbe p = probe;
+            Platform.runLater(() -> {
+                if (disposing) {
+                    return;
+                }
+                boolean okVideo = p == null || !p.detected() || p.hasVideo();
+                boolean okAudio = p == null || !p.detected() || p.hasAudio()
+                        || (AppConfig.hasMicConfigured() && JavaSoundRecorder.isAvailable());
+                cameraAvailable = okVideo;
+                micAvailable = okAudio;
+                if (wantAudio) {
+                    if (okAudio) {
+                        micOn = true;
+                        appendChatOnFxThread("系统", "已检测到麦克风，麦克风已开启。");
+                    } else {
+                        appendChatOnFxThread("系统",
+                                "仍未检测到麦克风设备。请插入麦克风或修复声卡驱动后重试。");
+                    }
+                }
+                if (wantVideo) {
+                    if (okVideo) {
+                        camOn = true;
+                        appendChatOnFxThread("系统", "已检测到摄像头，摄像头已开启。");
+                        refreshControlBarVisuals();
+                        startCameraPreview();
+                    } else {
+                        appendChatOnFxThread("系统",
+                                "仍未检测到摄像头设备。请检查设备连接，或是否被其他程序占用。");
+                    }
+                }
+                refreshControlBarVisuals();
+                updateCanvasPlaceholder();
+            });
+        }, "device-reprobe");
+        t.setDaemon(true);
+        t.start();
     }
 
     private void handleScreenShareFailure(String message) {
+        pendingRecordAfterShare = false;
         FfmpegService.RecordingSession activeSession = session;
         if (activeSession == null || !activeSession.isScreenCaptured()) {
             stopScreenShare();
@@ -296,8 +425,17 @@ public class MeetingRoomView extends BorderPane {
         titleLabel.setFont(Font.font(null, FontWeight.BOLD, 17));
         titleLabel.setStyle("-fx-text-fill: #f4f6fc;");
 
-        Label meetingId = new Label("会议 ID: " + buildMeetingId());
+        Label meetingId = meetingIdLabel;
+        meetingId.setText("会议 ID: " + meetingNumber);
         meetingId.setStyle("-fx-text-fill: #98a0b5; -fx-font-size: 12px;");
+        meetingId.setTooltip(new Tooltip("点击复制会议号"));
+        meetingId.setOnMouseClicked(e -> {
+            javafx.scene.input.ClipboardContent cc = new javafx.scene.input.ClipboardContent();
+            cc.putString(meetingNumber);
+            javafx.scene.input.Clipboard.getSystemClipboard().setContent(cc);
+            meetingId.setText("已复制会议号: " + meetingNumber);
+            appendChat("系统", "会议号已复制到剪贴板：" + meetingNumber);
+        });
 
         VBox titleBox = new VBox(2, titleLabel, meetingId);
         titleBox.setAlignment(Pos.CENTER_LEFT);
@@ -785,7 +923,9 @@ public class MeetingRoomView extends BorderPane {
             applyRoomBtnClass(micBtn, micOn ? "room-btn-on" : "room-btn-idle");
             micBtn.setTooltip(new Tooltip(micBtn.isDisabled()
                     ? "录制启动/进行中已锁定麦克风，停止录制后可切换"
-                    : (micOn ? "麦克风已开启，点击静音" : "麦克风已静音，点击开启")));
+                    : (!micAvailable && !micOn
+                        ? "未检测到可用麦克风设备"
+                        : (micOn ? "麦克风已开启，点击静音" : "麦克风已静音，点击开启"))));
         }
 
         if (camBtn != null) {
@@ -794,7 +934,9 @@ public class MeetingRoomView extends BorderPane {
             applyRoomBtnClass(camBtn, camOn ? "room-btn-on" : "room-btn-idle");
             camBtn.setTooltip(new Tooltip(camBtn.isDisabled()
                     ? "录制启动/进行中已锁定摄像头，停止录制后可切换"
-                    : (camOn ? "摄像头已开启，点击关闭预览" : "摄像头已关闭，点击开启预览")));
+                    : (!cameraAvailable && !camOn
+                        ? "未检测到可用摄像头设备"
+                        : (camOn ? "摄像头已开启，点击关闭预览" : "摄像头已关闭，点击开启预览"))));
         }
 
         if (shareBtn != null) {
@@ -823,7 +965,9 @@ public class MeetingRoomView extends BorderPane {
             }
             applyRoomBtnClass(recordBtn, recording ? "room-btn-recording" : "room-btn-record-ready");
             if (!recording && !canCapture) {
-                recordBtn.setTooltip(new Tooltip("请开启摄像头、麦克风或屏幕共享后再录制"));
+                recordBtn.setTooltip(new Tooltip(!cameraAvailable && !micAvailable
+                        ? "未检测到摄像头/麦克风：请先开启屏幕共享，即可仅录制屏幕"
+                        : "请开启摄像头、麦克风或屏幕共享后再录制"));
             } else if (transcribing) {
                 recordBtn.setTooltip(new Tooltip("正在转写会议纪要，请等待转写结束后再录制"));
             } else if (recording) {
@@ -854,7 +998,9 @@ public class MeetingRoomView extends BorderPane {
             hintText = "● 录制进行中：采集画面已锁定 · 停止录制后自动生成纪要";
             hintColor = "#fca5a5";
         } else if (!canCapture) {
-            hintText = "⚠ 摄像头、麦克风和屏幕共享均已关闭，请至少开启一项";
+            hintText = (!cameraAvailable && !micAvailable)
+                    ? "⚠ 未检测到摄像头/麦克风：点击「共享屏幕」后即可仅录制屏幕"
+                    : "⚠ 摄像头、麦克风和屏幕共享均已关闭，请至少开启一项";
             hintColor = "#fbbf24";
         } else if (hasTranscript) {
             hintText = "✅ 会议纪要已生成并自动保存，可在右侧「纪要」页或「会议概要查询」查看";
@@ -916,7 +1062,7 @@ public class MeetingRoomView extends BorderPane {
                 Alert alert = new Alert(Alert.AlertType.INFORMATION);
                 alert.setTitle("会议时间到");
                 alert.setHeaderText("本次会议已到达设定时长，会议自动结束");
-                alert.showAndWait();
+                DialogUtil.show(this, alert);
                 if (!disposing) {
                     exitRoom();
                 }
@@ -1052,6 +1198,10 @@ public class MeetingRoomView extends BorderPane {
                 previewBadge.setVisible(true);
                 applyStageLayout();
                 appendChat("系统", "屏幕共享中。");
+                if (pendingRecordAfterShare && !disposing) {
+                    pendingRecordAfterShare = false;
+                    startRecording();
+                }
             });
 
             // 探测完成后再按真实后端启动周期任务（FixedDelay 保证上一帧处理完才拍下一帧）
@@ -1104,6 +1254,7 @@ public class MeetingRoomView extends BorderPane {
     private void stopScreenShare() {
         sharing = false;
         screenShareReady = false;
+        pendingRecordAfterShare = false;
         pendingCanvasFrame.set(null);
         pendingPipFrame.set(null);
         if (shareFuture != null) {
@@ -1421,7 +1572,7 @@ public class MeetingRoomView extends BorderPane {
             buttons.add(ButtonType.CLOSE);
             alert.getButtonTypes().setAll(buttons);
         }
-        java.util.Optional<ButtonType> chosen = alert.showAndWait();
+        java.util.Optional<ButtonType> chosen = DialogUtil.show(this, alert);
         if (disposing || chosen.isEmpty()) {
             return;
         }
@@ -1580,6 +1731,7 @@ public class MeetingRoomView extends BorderPane {
         this.lastAudioPath = s.getAudioPath();
 
         refreshControlBarVisuals();
+        recordBadge.setText("● 录制中 00:00");
         recordBadge.setStyle(recordBadgeStyle(true));
 
         String modeText = switch (s.getMode()) {
@@ -1598,8 +1750,11 @@ public class MeetingRoomView extends BorderPane {
                 case SCREEN_ONLY -> "";
             };
         }
+        if (s.isAudioFallback()) {
+            modeText += "（音频：Java Sound 兼容模式）";
+        }
         appendChat("系统", "录制中（" + modeText + "）");
-        if (micOn && s.getMode() != FfmpegService.CaptureMode.CAMERA_AND_MIC
+        if (micOn && !s.isAudioFallback() && s.getMode() != FfmpegService.CaptureMode.CAMERA_AND_MIC
                 && s.getMode() != FfmpegService.CaptureMode.CAMERA_AND_MIC_SEPARATE
                 && s.getMode() != FfmpegService.CaptureMode.MIC_ONLY) {
             appendChat("系统", "⚠ 麦克风未能采集（已自动降级为无音轨录制），结束录制后无法生成转写纪要。");
@@ -1941,20 +2096,7 @@ public class MeetingRoomView extends BorderPane {
      */
     private Path writeSummaryFile(String content) {
         try {
-            Path dir = AppConfig.summaryDir();
-            Files.createDirectories(dir);
-            String safe = meetingTitle == null ? "会议"
-                    : meetingTitle.replaceAll("[\\\\/:*?\"<>|\\s]+", "_");
-            if (safe.isBlank()) {
-                safe = "会议";
-            }
-            String fileName = safe + "_纪要_"
-                    + java.time.LocalDateTime.now().format(
-                            java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
-                    + ".md";
-            Path out = dir.resolve(fileName);
-            Files.writeString(out, content, java.nio.charset.StandardCharsets.UTF_8);
-            return out;
+            return SummaryStore.write(AppConfig.summaryDir(), meetingTitle, content, null);
         } catch (Exception e) {
             return null;
         }
@@ -2027,7 +2169,7 @@ public class MeetingRoomView extends BorderPane {
         return String.format("%.1f MB", bytes / (1024.0 * 1024.0));
     }
 
-    /** 录制启动失败提示（只保留用户能操作的关键信息）。 */
+    /** 录制启动失败提示（展示完整原因与可执行的排查建议；可一键改为仅共享屏幕录制）。 */
     private void showRecordingFailure(Exception ex) {
         String msg = ex.getMessage() == null ? ex.toString() : ex.getMessage();
         appendChat("系统", "录制启动失败：" + firstLine(msg));
@@ -2035,13 +2177,41 @@ public class MeetingRoomView extends BorderPane {
         Alert alert = new Alert(Alert.AlertType.WARNING);
         alert.setTitle("无法开始录制");
         alert.setHeaderText("音视频设备启动失败");
-        alert.setContentText(firstLine(msg) + "\n\n"
+        alert.setContentText(msg + "\n\n"
                 + "请检查：\n"
                 + "· 摄像头 / 麦克风是否被其他程序占用\n"
                 + "· 设备是否已在系统中启用\n"
-                + "· 也可以只开启其中一个设备后再试");
-        alert.getDialogPane().setPrefWidth(520);
-        alert.showAndWait();
+                + "· 也可以只开启其中一个设备后再试\n"
+                + "· 没有麦克风/摄像头时，可开启「共享屏幕」后仅录制屏幕");
+        alert.getDialogPane().setPrefWidth(600);
+
+        boolean screenOnlyAlready = sharing && screenShareReady && !camOn && !micOn;
+        ButtonType retryScreen = new ButtonType("开启屏幕共享并重试", ButtonBar.ButtonData.OK_DONE);
+        if (screenOnlyAlready) {
+            alert.getButtonTypes().setAll(ButtonType.CLOSE);
+        } else {
+            alert.getButtonTypes().setAll(retryScreen, ButtonType.CLOSE);
+        }
+
+        java.util.Optional<ButtonType> chosen = DialogUtil.show(this, alert);
+        if (disposing || chosen.isEmpty()) {
+            return;
+        }
+        if (chosen.get() == retryScreen) {
+            // 用户选择仅录屏幕：关闭摄像头/麦克风，必要时开启共享，共享就绪后自动开始录制
+            camOn = false;
+            micOn = false;
+            refreshControlBarVisuals();
+            updateCanvasPlaceholder();
+            if (sharing && screenShareReady) {
+                startRecording();
+            } else if (sharing) {
+                pendingRecordAfterShare = true;
+            } else {
+                pendingRecordAfterShare = true;
+                startScreenShare();
+            }
+        }
     }
 
     private String firstLine(String s) {
@@ -2061,6 +2231,11 @@ public class MeetingRoomView extends BorderPane {
             appendChat("系统", "录制中不可切换采集设备，请先停止录制。");
             return;
         }
+        if (!micOn && !micAvailable) {
+            appendChat("系统", "未检测到可用的麦克风设备，正在重新检测…");
+            reprobeDevices(false, true);
+            return;
+        }
         micOn = !micOn;
         refreshControlBarVisuals();
         appendChat("系统", micOn ? "麦克风已开启" : "麦克风已静音");
@@ -2072,6 +2247,11 @@ public class MeetingRoomView extends BorderPane {
     private void toggleCamera() {
         if (session != null) {
             appendChat("系统", "录制中不可切换采集设备，请先停止录制。");
+            return;
+        }
+        if (!camOn && !cameraAvailable) {
+            appendChat("系统", "未检测到可用的摄像头设备，正在重新检测…");
+            reprobeDevices(true, false);
             return;
         }
         camOn = !camOn;
@@ -2099,6 +2279,7 @@ public class MeetingRoomView extends BorderPane {
         String line = "[" + java.time.LocalTime.now()
                 .format(java.time.format.DateTimeFormatter.ofPattern("HH:mm:ss"))
                 + "] " + who + "：" + text + "\n";
+        System.out.print(line);   // 同步写入控制台/启动日志，方便排查界面问题
         Platform.runLater(() -> {
             chatArea.appendText(line);
             chatArea.setScrollTop(Double.MAX_VALUE);
@@ -2113,10 +2294,12 @@ public class MeetingRoomView extends BorderPane {
             confirm.setContentText("当前正在录制，结束后录制会自动停止并保存文件（大约需要几秒）。");
         } else if (transcribing) {
             confirm.setContentText("当前正在进行语音转写，现在离开将不会等待转写完成入库（可稍后在「会议概要查询」重新转写）。确定离开？");
+        } else if (lastVideoPath == null && lastAudioPath == null) {
+            confirm.setContentText("本次会议尚未录制，结束后不会保存会议记录。确定返回主界面？");
         } else {
             confirm.setContentText("结束后将返回主界面。");
         }
-        confirm.showAndWait().ifPresent(bt -> {
+        DialogUtil.show(this, confirm).ifPresent(bt -> {
             if (bt == javafx.scene.control.ButtonType.OK && !disposing) {
                 exitRoom();
             }
@@ -2367,7 +2550,7 @@ public class MeetingRoomView extends BorderPane {
         alert.setTitle(title);
         alert.setHeaderText(null);
         alert.setContentText(content);
-        alert.showAndWait();
+        DialogUtil.show(this, alert);
     }
 
     public String getMeetingTitle() {

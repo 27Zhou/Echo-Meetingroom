@@ -199,9 +199,27 @@ public final class JavaSoundRecorder {
     /* ==================== 设备选择与 WAV 头 ==================== */
 
     private static TargetDataLine openBestLine(DataLine.Info info) throws Exception {
-        String want = AppConfig.micDevice();
-        if (want != null && !want.isBlank()) {
-            String wantLower = want.toLowerCase(Locale.ROOT);
+        Mixer.Info chosen = selectMixer(info);
+        if (chosen != null) {
+            return (TargetDataLine) AudioSystem.getMixer(chosen).getLine(info);
+        }
+        return (TargetDataLine) AudioSystem.getLine(info);
+    }
+
+    /**
+     * 选择 Java Sound 录音混音器：
+     * <ol>
+     *   <li>若显式设置环境变量 {@code ECHO_MIC_DEVICE}，按名称/品牌匹配（例如 "iKF-V11 Pro"）；</li>
+     *   <li>否则优先 DirectSound 的「主声音捕获驱动程序」，它跟随 Windows 默认录音设备；</li>
+     *   <li>再否则交给 Java Sound 默认线路。</li>
+     * </ol>
+     * 注意：不能用 {@link AppConfig#micDevice()} 的默认 ffmpeg 名称来选 Java Sound 设备，
+     * 否则 Windows 默认麦克风是 USB 耳机时会被强制切到板载阵列。
+     */
+    private static Mixer.Info selectMixer(DataLine.Info info) {
+        String explicit = System.getenv("ECHO_MIC_DEVICE");
+        if (explicit != null && !explicit.isBlank()) {
+            String wantLower = explicit.toLowerCase(Locale.ROOT);
             for (Mixer.Info mi : AudioSystem.getMixerInfo()) {
                 try {
                     Mixer mixer = AudioSystem.getMixer(mi);
@@ -210,13 +228,27 @@ public final class JavaSoundRecorder {
                     }
                     String name = (mi.getName() + " " + mi.getDescription()).toLowerCase(Locale.ROOT);
                     if (matches(name, wantLower)) {
-                        return (TargetDataLine) mixer.getLine(info);
+                        return mi;
                     }
                 } catch (Exception ignored) {
                 }
             }
         }
-        return (TargetDataLine) AudioSystem.getLine(info);
+        // Windows 默认录音设备：DirectSound 主声音捕获驱动
+        for (Mixer.Info mi : AudioSystem.getMixerInfo()) {
+            try {
+                Mixer mixer = AudioSystem.getMixer(mi);
+                if (!mixer.isLineSupported(info)) {
+                    continue;
+                }
+                String name = (mi.getName() + " " + mi.getDescription()).toLowerCase(Locale.ROOT);
+                if (name.contains("主声音捕获") || name.contains("primary sound capture")) {
+                    return mi;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
     }
 
     /** 名称匹配：配置项里括号内的设备名命中，或整体包含即可。 */
@@ -234,22 +266,14 @@ public final class JavaSoundRecorder {
     }
 
     private static String detectMixerName(DataLine.Info info) {
-        String want = AppConfig.micDevice();
-        if (want != null && !want.isBlank()) {
-            String wantLower = want.toLowerCase(Locale.ROOT);
-            for (Mixer.Info mi : AudioSystem.getMixerInfo()) {
-                try {
-                    Mixer mixer = AudioSystem.getMixer(mi);
-                    if (!mixer.isLineSupported(info)) {
-                        continue;
-                    }
-                    String name = (mi.getName() + " " + mi.getDescription()).toLowerCase(Locale.ROOT);
-                    if (matches(name, wantLower)) {
-                        return mi.getName();
-                    }
-                } catch (Exception ignored) {
-                }
+        Mixer.Info chosen = selectMixer(info);
+        if (chosen != null) {
+            String name = chosen.getName();
+            if (name.contains("主声音捕获") || name.toLowerCase(Locale.ROOT)
+                    .contains("primary sound capture")) {
+                return "Windows 默认录音设备（" + name + "）";
             }
+            return name;
         }
         for (Mixer.Info mi : AudioSystem.getMixerInfo()) {
             try {

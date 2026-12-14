@@ -269,7 +269,7 @@ powershell -ExecutionPolicy Bypass -File .\setup-whisper.ps1
 
 - **环境诊断**：登录页 / 主界面顶栏的「环境诊断」按钮，一键检查数据库、FFmpeg 版本、Whisper、摄像头/麦克风与数据目录，可复制诊断信息。
 - **设备自动探测**：进入会议室后在后台枚举摄像头/麦克风；未检测到设备时自动关闭对应开关并在聊天区提示，避免「按钮亮着但一录就失败」；点击关闭的设备按钮会重新探测（支持热插拔）。
-- **Java Sound 音频兜底**：部分 Windows 机器声卡驱动没有注册 DirectShow 采集滤镜（FFmpeg 报 `Could not enumerate audio only devices`），但 Windows 录音端点可用。此时自动改用 Java Sound 录制 16 kHz 单声道 WAV，视频仍由 FFmpeg 录制，停止后自动把 WAV 混流成 AAC 音轨嵌入 MP4；转写直接使用这份 WAV。
+- **Java Sound 音频兜底**：部分 Windows 机器声卡驱动没有注册 DirectShow 采集滤镜（FFmpeg 报 `Could not enumerate audio only devices`），但 Windows 录音端点可用。此时自动改用 Java Sound 录制 16 kHz 单声道 WAV（默认跟随 **Windows 默认录音设备**，可用 `ECHO_MIC_DEVICE` 指定设备名，如 `iKF-V11 Pro`），视频仍由 FFmpeg 录制，停止后自动把 WAV 混流成 AAC 音轨嵌入 MP4；转写直接使用这份 WAV。
 - **仅屏幕录制回退**：录制启动失败时弹窗给出具体原因与排查建议，并可一键「开启屏幕共享并重试」，自动降级为仅屏幕录制。
 - **对话框置顶**：所有提示/确认框统一绑定主窗口并置顶，不再被其它程序窗口挡住。
 - **导出覆盖**：同一会议重复「导出纪要」会覆盖已有 .md 文件，不再堆积大量带时间戳的重复文件。

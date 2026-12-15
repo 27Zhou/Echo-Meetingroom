@@ -34,9 +34,10 @@ echo ""
 echo "🔍 正在枚举 Windows 摄像头/麦克风设备..."
 DEVICES=$("$WIN_FFMPEG" -hide_banner -list_devices true -f dshow -i dummy 2>&1 | tr -d '\r' || true)
 
-CAM=$(echo "$DEVICES" | grep -oP '(?<=")[^"]+(?=" \(video\))' | head -1 || true)
+# FFmpeg 8/9 输出格式为 (video) / (video, audio) / (audio) / (none)
+CAM=$(echo "$DEVICES" | grep -oP '(?<=")[^"]+(?=" \([^)]*\bvideo\b[^)]*\))' | head -1 || true)
 MIC=$(echo "$DEVICES" \
-  | grep -oP '(?<=")[^"]+(?=" \(audio\))' \
+  | grep -oP '(?<=")[^"]+(?=" \([^)]*\baudio\b[^)]*\))' \
   | grep -iP 'microphone|麦克风|(?<![A-Za-z])mic(?![A-Za-z])' \
   | head -1 || true)
 

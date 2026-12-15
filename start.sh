@@ -282,9 +282,11 @@ else
 
     echo "  枚举摄像头/麦克风…"
     DEVICES=$("$WIN_FFMPEG" -hide_banner -list_devices true -f dshow -i dummy 2>&1 | tr -d '\r' || true)
-    CAM=$(printf '%s\n' "$DEVICES" | grep -oP '(?<=")[^"]+(?=" \(video\))' | head -1 || true)
+    # FFmpeg 8/9 的 dshow 枚举会输出 (video) / (video, audio) / (audio) / (none)，
+    # 这里同时兼容旧格式与含多个类型的新格式。
+    CAM=$(printf '%s\n' "$DEVICES" | grep -oP '(?<=")[^"]+(?=" \([^)]*\bvideo\b[^)]*\))' | head -1 || true)
     MIC=$(printf '%s\n' "$DEVICES" \
-      | grep -oP '(?<=")[^"]+(?=" \(audio\))' \
+      | grep -oP '(?<=")[^"]+(?=" \([^)]*\baudio\b[^)]*\))' \
       | grep -iP 'microphone|麦克风|(?<![A-Za-z])mic(?![A-Za-z])' \
       | head -1 || true)
 

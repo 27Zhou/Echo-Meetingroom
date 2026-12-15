@@ -108,7 +108,7 @@ public final class AppConfig {
     public static String ffmpegPath() {
         String configured = System.getenv("ECHO_FFMPEG");
         if (configured != null && !configured.isBlank()) {
-            return configured;
+            return asciiSafeExecutable(configured, "ffmpeg");
         }
         return resolveTool("ffmpeg");
     }
@@ -117,7 +117,7 @@ public final class AppConfig {
     public static String ffprobePath() {
         String configured = System.getenv("ECHO_FFPROBE");
         if (configured != null && !configured.isBlank()) {
-            return configured;
+            return asciiSafeExecutable(configured, "ffprobe");
         }
         return resolveTool("ffprobe");
     }
@@ -128,10 +128,70 @@ public final class AppConfig {
         for (Path root : candidateRoots()) {
             Path candidate = root.resolve("tools").resolve("ffmpeg").resolve(exeName);
             if (Files.isExecutable(candidate)) {
-                return candidate.toString();
+                return asciiSafeExecutable(candidate.toString(), baseName);
             }
         }
         return baseName;
+    }
+
+    /**
+     * 保证 FFmpeg 可执行文件路径只含 ASCII 字符。
+     * <p>
+     * Windows 新版摄像头隐私校验（含 DirectShow 绑定）对含中文等非 ASCII 字符的
+     * 可执行文件路径会失败，表现为 FFmpeg 报
+     * {@code Unable to BindToObject ... (E_ACCESSDENIED)}，看起来像“摄像头被占用”。
+     * 项目位于中文目录（如 {@code D:\deepseekharness工作区\...}）时，
+     * 这里自动把 ffmpeg/ffprobe 复制到用户本地英文目录再执行。
+     *
+     * @param path      原始可执行文件路径
+     * @param baseName  ffmpeg / ffprobe（用于目标文件名）
+     * @return 原路径（无需迁移或迁移失败）或迁移后的 ASCII 路径
+     */
+    private static final java.util.Map<String, String> ASCII_SAFE_CACHE =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static String asciiSafeExecutable(String path, String baseName) {
+        if (!isWindows() || path == null || path.isBlank() || isAscii(path)) {
+            return path;
+        }
+        String cached = ASCII_SAFE_CACHE.get(path);
+        if (cached != null) {
+            return cached;
+        }
+        try {
+            Path src = Paths.get(path);
+            if (!Files.isRegularFile(src)) {
+                return path;
+            }
+            String base = System.getenv("LOCALAPPDATA");
+            if (base == null || base.isBlank()) {
+                base = System.getProperty("user.home", ".");
+            }
+            Path dir = Paths.get(base).resolve("EchoMeetingRoom").resolve("tools").resolve("ffmpeg");
+            Files.createDirectories(dir);
+            String fileName = src.getFileName().toString();
+            Path dst = dir.resolve(fileName);
+            if (!Files.isRegularFile(dst)
+                    || Files.size(dst) != Files.size(src)
+                    || Files.getLastModifiedTime(dst).toMillis() < Files.getLastModifiedTime(src).toMillis()) {
+                Files.copy(src, dst, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+            String result = dst.toString();
+            ASCII_SAFE_CACHE.put(path, result);
+            return result;
+        } catch (Exception e) {
+            return path;
+        }
+    }
+
+    /** 字符串是否全为 ASCII 字符。 */
+    private static boolean isAscii(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) > 127) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

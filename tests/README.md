@@ -15,10 +15,13 @@ tests/
 ├─ TestRunner.java     测试主体（129 条用例，自带 HTML/MD 报告生成）
 ├─ assets/jfk.wav      真实英语语音样本（K 组转写测试用）
 ├─ legacy/             早期小冒烟（LoginSmoke/MeetingSmoke/WhisperSmoke/SmokeSuite）
+├─ 测试报告.md / .html  仓库附带的一份 2026-12-14 测试报告（129 项）
 └─ 报告/、logs/         运行后生成（已被 .gitignore 忽略，不入库）
 ```
 
 ## 怎么跑
+
+仓库已附带一份 2026-12-14 的测试报告：`tests/测试报告.md`（综合版：自动化 + 界面实测 + 修复记录 + 未验证项）和 `tests/测试报告.html`（129 项自动化明细）。
 
 ### 方式 1：双击
 

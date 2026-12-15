@@ -92,6 +92,16 @@ public class MainApp extends Application {
         }
 
         registerShutdownHook();
+
+        // 上次异常退出/被强杀可能遗留 ffmpeg.exe 仍占着摄像头（DirectShow 独占），
+        // 后台清理一次，避免用户进入会议室时看到“摄像头被占用”。
+        if (AppConfig.isWindowsFfmpeg()) {
+            Thread staleCleanup = new Thread(ProcessCleanup::sweepWindowsOrphans,
+                    "stale-capture-cleanup");
+            staleCleanup.setDaemon(true);
+            staleCleanup.start();
+        }
+
         showLogin();
 
         stage.setTitle(AppConfig.APP_NAME + " · " + AppConfig.APP_SLOGAN);

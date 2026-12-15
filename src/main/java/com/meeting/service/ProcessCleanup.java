@@ -36,7 +36,8 @@ public final class ProcessCleanup {
     public static <T extends Process> T track(T process) {
         if (process != null) {
             TRACKED.add(process);
-            if (WSL_HOST && AppConfig.isWindowsFfmpeg()) {
+            // 原生 Windows 与 WSL 调用 ffmpeg.exe 都可能留下孤儿进程占用 DirectShow 设备
+            if (AppConfig.isWindowsFfmpeg()) {
                 windowsHostUsed = true;
             }
         }
@@ -45,7 +46,7 @@ public final class ProcessCleanup {
 
     /** 显式标记本次运行启动过 Windows 侧辅助进程（如 WSL 抓屏 PowerShell）。 */
     public static void markWindowsHostUsed() {
-        if (WSL_HOST) {
+        if (WSL_HOST || AppConfig.isWindows()) {
             windowsHostUsed = true;
         }
     }
@@ -148,14 +149,20 @@ public final class ProcessCleanup {
             }
         }
 
-        if (WSL_HOST && windowsHostUsed && (hadLiveProcess || forceWindowsSweep)) {
+        if (windowsHostUsed && (hadLiveProcess || forceWindowsSweep)) {
             sweepWindowsOrphans();
         }
     }
 
-    /** 清理仍残留在 Windows 宿主机上的本项目采集进程（仅按明确命令行特征匹配）。 */
+    /**
+     * 清理仍残留在 Windows 宿主机上的本项目采集进程（仅按明确命令行特征匹配）。
+     * <p>
+     * 原生 Windows 下同样需要：应用被强杀 / 崩溃 / IDE 停止后，子进程 ffmpeg.exe
+     * 不会随父进程自动退出，它会一直独占 DirectShow 摄像头，导致下次启动报
+     * {@code Unable to BindToObject}（界面显示“摄像头被占用”）。
+     */
     public static void sweepWindowsOrphans() {
-        if (!WSL_HOST) {
+        if (!WSL_HOST && !AppConfig.isWindows()) {
             return;
         }
         String projectRootWin = wslRootMarker();

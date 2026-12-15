@@ -160,7 +160,10 @@ mvn -o javafx:run
 ```
 EchoMeetingRoom/
 ├── pom.xml                       # 依赖与 javafx-maven-plugin
-├── start.sh                      # 一键启动：自动拉起数据库容器 + 初始化表 + 探测设备 + 运行
+├── start.sh                      # Linux 一键启动：自动拉起数据库容器 + 初始化表 + 探测设备 + 运行
+├── start-windows.ps1             # Windows 一键启动：自动定位 JDK/DB/FFmpeg，处理摄像头权限
+├── stop-windows.ps1              # Windows 一键停止
+├── 一键启动.bat / 停止.bat        # Windows 双击入口
 ├── sql/init.sql                  # 建库建表 + 测试账号
 ├── run-with-windows-camera.sh    # WSL 下调用 Windows 摄像头启动脚本（自动探测设备名）
 ├── src/main/java/com/meeting/
@@ -176,6 +179,7 @@ EchoMeetingRoom/
 │   ├── service/
 │   │   ├── FfmpegService.java    # FFmpeg 采集封装（摄像头+麦克风 → MP4 + WAV）+ 设备探测
 │   │   ├── JavaSoundRecorder.java# FFmpeg 无音频设备时的麦克风录音兜底（16k 单声道 WAV）
+│   │   ├── CameraPermission.java # Windows 摄像头隐私权限检测 / 开启引导
 │   │   ├── MediaPlayerLauncher.java # 跨平台启动录像默认播放器
 │   │   ├── WhisperService.java   # 使用本地 whisper.cpp 执行语音转写
 │   │   ├── Diagnostics.java      # 环境诊断与麦克风自检
@@ -307,6 +311,17 @@ powershell -ExecutionPolicy Bypass -File .\tests\run-tests.ps1 -Open
 ```
 
 缺少数据库/FFmpeg/Whisper/桌面时，相关用例会自动 SKIP；通过 `ECHO_DB_URL` 等环境变量可指向其它数据库。报告输出在 `tests\报告\`（已被 `.gitignore` 忽略）。
+
+### 5.7 Windows 一键启动与摄像头权限
+
+Windows 上推荐双击 `一键启动.bat`（调用 `start-windows.ps1`）：自动定位 JDK 17+ / MariaDB / FFmpeg / MySQL 驱动，复用或启动数据库、增量编译并启动应用；`停止.bat` 关闭应用与数据库。
+
+摄像头相关说明：
+
+- 应用会把位于中文路径下的 ffmpeg/ffprobe 自动复制到 `%LOCALAPPDATA%\EchoMeetingRoom\tools\ffmpeg\` 再调用（`start-windows.ps1` 也会预先复制）。Windows 11 较新版本的摄像头隐私校验会对含中文等非 ASCII 字符的可执行文件路径报 `Unable to BindToObject` / `E_ACCESSDENIED`，这是此前摄像头打不开的根本原因。
+- 首次使用摄像头时，Windows 可能弹出“未验证应用请求摄像头权限”；也可在「设置 → 隐私和安全性 → 摄像头」中允许桌面应用 / 未签名应用访问摄像头。应用内摄像头权限对话框（`CameraPermission`）会检测并引导开启。
+- 使用摄像头前请关闭占用摄像头的程序（微信 / QQ / OBS / 浏览器等）；失败原因会写入聊天区与 `.run\app.out.log`。
+- 仓库不包含 FFmpeg/Whisper 二进制（`tools/` 被 `.gitignore` 忽略）；换机器请先安装或按 README 2.2 放到 `tools\`。
 
 ---
 

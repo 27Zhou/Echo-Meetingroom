@@ -55,6 +55,11 @@ public class FfmpegCameraPreview {
 
     /** 串行化预览启动与停止，避免快速重进会议室时新旧 FFmpeg 抢占同一摄像头。 */
     private static final Object DEVICE_HANDOVER_LOCK = new Object();
+    /**
+     * 全局当前预览进程：不同 {@link FfmpegCameraPreview} 实例（重进会议室会新建视图）
+     * 之间也必须先等上一个进程真正退出，DirectShow 摄像头一次只允许一个进程打开。
+     */
+    private static Process sharedProcess;
     /** 是否正在预览。 */
     private final AtomicBoolean running = new AtomicBoolean(false);
     /** 启停串行锁，避免快速开关摄像头时 start/stop 竞态。 */
@@ -72,6 +77,8 @@ public class FfmpegCameraPreview {
     private Thread acceptThread;
     private Thread readThread;
     private Thread decodeThread;
+    /** FFmpeg stderr 中最近一条错误行，用于快速失败时给出可读原因。 */
+    private volatile String lastErrorLine = "";
 
     private volatile Consumer<BufferedImage> frameSink;
     private volatile Consumer<String> logSink;
@@ -91,6 +98,7 @@ public class FfmpegCameraPreview {
             this.frameSink = onFrame;
             this.logSink = onLog;
             this.latestJpeg.set(null);
+            this.lastErrorLine = "";
 
             // 1. 先占一个空闲端口，FFmpeg 主动连过来
             serverSocket = new ServerSocket(0);
@@ -103,27 +111,103 @@ public class FfmpegCameraPreview {
             List<String> cmd = buildPreviewCommand(port);
             log("[预览] 命令：" + String.join(" ", cmd));
 
-            synchronized (DEVICE_HANDOVER_LOCK) {
-                ProcessBuilder pb = new ProcessBuilder(cmd);
-                pb.redirectErrorStream(true);
-                ffmpegProcess = ProcessCleanup.track(pb.start());
-                activeFfmpegProcess = ffmpegProcess;
+            Process liveProcess = null;
+            Socket connected = null;
+            IOException launchFailure = null;
+
+            // 摄像头可能刚被上一个预览/录制进程释放，DirectShow 句柄释放有延迟：
+            // 绑定失败时清理残留进程并短暂重试，而不是直接把“被占用”抛给用户。
+            for (int attempt = 0; attempt < 3; attempt++) {
+                lastErrorLine = "";
+                final Process process;
+                synchronized (DEVICE_HANDOVER_LOCK) {
+                    Process previous = sharedProcess;
+                    sharedProcess = null;
+                    if (previous != null) {
+                        ProcessCleanup.terminateNow(previous, 1500);
+                        sleepQuietly(150);
+                    } else if (attempt > 0) {
+                        sleepQuietly(150L * attempt);
+                    }
+                    ProcessBuilder pb = new ProcessBuilder(cmd);
+                    pb.redirectErrorStream(true);
+                    process = ProcessCleanup.track(pb.start());
+                    sharedProcess = process;
+                    ffmpegProcess = process;
+                    activeFfmpegProcess = process;
+                }
+
+                // 3. FFmpeg 的日志单独一个线程读掉，否则管道写满会卡住它
+                startLogDrain(process);
+
+                // 4. 等 FFmpeg 连入：如果绑定设备失败，进程会很快退出，这里可以快速重试
+                connected = awaitConnectionOrExit(process, serverSocket, 1200);
+                if (connected != null) {
+                    liveProcess = process;
+                    break;
+                }
+                if (process.isAlive()) {
+                    // 摄像头打开较慢（>1.2s）：继续交给 acceptLoop 等待连接
+                    liveProcess = process;
+                    break;
+                }
+
+                // 进程已退出：收集 stderr 错误并决定是否重试
+                waitForErrorLine(250);
+                String err = lastErrorLine.isBlank()
+                        ? "FFmpeg 启动后立即退出（exit=" + (process.isAlive() ? "?" : process.exitValue()) + "）"
+                        : lastErrorLine;
+                launchFailure = new IOException("摄像头打开失败：" + err);
+                synchronized (DEVICE_HANDOVER_LOCK) {
+                    if (sharedProcess == process) {
+                        sharedProcess = null;
+                    }
+                }
+                ProcessCleanup.terminateNow(process, 500);
+                ffmpegProcess = null;
+                activeFfmpegProcess = null;
+
+                if (attempt < 2 && isBusyError(err)) {
+                    log("[预览] 摄像头可能被占用，正在重试（" + (attempt + 2) + "/3）：" + err);
+                    if (AppConfig.isWindowsFfmpeg()) {
+                        ProcessCleanup.sweepWindowsOrphans();
+                    }
+                    continue;
+                }
+                break;
             }
 
-            // 3. FFmpeg 的日志单独一个线程读掉，否则管道写满会卡住它
-            startLogDrain(ffmpegProcess);
+            if (liveProcess == null) {
+                closeQuietly(serverSocket);
+                serverSocket = null;
+                activeServerSocket = null;
+                log("[预览] 启动失败：" + (launchFailure == null ? "未知错误" : launchFailure.getMessage()));
+                throw launchFailure != null ? launchFailure
+                        : new IOException("摄像头打开失败：FFmpeg 未能启动");
+            }
 
             running.set(true);
 
-            // 4. 解码线程与 TCP 收帧解耦：始终只解码最新一帧，丢弃积压旧帧
+            // 5. 解码线程与 TCP 收帧解耦：始终只解码最新一帧，丢弃积压旧帧
             decodeThread = new Thread(this::decodeLoop, "camera-preview-decode");
             decodeThread.setDaemon(true);
             decodeThread.start();
 
-            // 5. 等待 FFmpeg 连入并持续收帧
-            acceptThread = new Thread(this::acceptLoop, "camera-preview-accept");
-            acceptThread.setDaemon(true);
-            acceptThread.start();
+            if (connected != null) {
+                configureClient(connected);
+                log("[预览] 已连接，开始接收画面");
+                final Socket sock = connected;
+                readThread = new Thread(() -> readFrames(sock), "camera-preview-read");
+                readThread.setDaemon(true);
+                readThread.start();
+            } else {
+                // 摄像头初始化较慢：后台等待 FFmpeg 连入并持续收帧
+                final Process proc = liveProcess;
+                final ServerSocket ss = serverSocket;
+                acceptThread = new Thread(() -> acceptLoop(proc, ss), "camera-preview-accept");
+                acceptThread.setDaemon(true);
+                acceptThread.start();
+            }
         }
     }
 
@@ -151,19 +235,29 @@ public class FfmpegCameraPreview {
             activeFfmpegProcess = null;
             synchronized (DEVICE_HANDOVER_LOCK) {
                 ProcessCleanup.terminate(process, 800, 1500);
+                if (sharedProcess == process) {
+                    sharedProcess = null;
+                }
             }
 
-            if (acceptThread != null) {
-                acceptThread.interrupt();
-                acceptThread = null;
+            // 等旧读线程/解码线程真正退出，避免它在新一轮 start 后把 running 改回 false
+            Thread at = acceptThread;
+            acceptThread = null;
+            if (at != null) {
+                at.interrupt();
+                joinQuietly(at, 400);
             }
-            if (readThread != null) {
-                readThread.interrupt();
-                readThread = null;
+            Thread rt = readThread;
+            readThread = null;
+            if (rt != null) {
+                rt.interrupt();
+                joinQuietly(rt, 500);
             }
-            if (decodeThread != null) {
-                decodeThread.interrupt();
-                decodeThread = null;
+            Thread dt = decodeThread;
+            decodeThread = null;
+            if (dt != null) {
+                dt.interrupt();
+                joinQuietly(dt, 300);
             }
             log("[预览] 已停止");
         }
@@ -181,7 +275,12 @@ public class FfmpegCameraPreview {
         Process p = activeFfmpegProcess;
         activeFfmpegProcess = null;
         ffmpegProcess = null;
-        ProcessCleanup.terminateNow(p, 1500);
+        synchronized (DEVICE_HANDOVER_LOCK) {
+            if (sharedProcess == p) {
+                sharedProcess = null;
+            }
+            ProcessCleanup.terminateNow(p, 1500);
+        }
     }
 
     public boolean isRunning() {
@@ -227,8 +326,9 @@ public class FfmpegCameraPreview {
             if (AppConfig.isWindowsFfmpeg()) {
                 cmd.add("-rtbufsize");
                 cmd.add("16M");
-                cmd.add("-video_size");
-                cmd.add("640x480");     // dshow 显式指定，避免部分摄像头挑到奇怪分辨率
+                // 不再写死 -video_size 640x480：部分笔记本内置摄像头只支持 1280x720，
+                // 强行指定 640x480 会报 "Could not set video options" 导致预览失败。
+                // 让 dshow 使用设备默认分辨率，再由下方 scale 滤镜缩到预览尺寸。
                 cmd.add("-i");
                 cmd.add("video=" + cam);
             } else if (AppConfig.isMac()) {
@@ -266,32 +366,90 @@ public class FfmpegCameraPreview {
                 ? AppConfig.cameraDevice() : detected;
     }
 
-    /** 等待 FFmpeg 连入。 */
-    private void acceptLoop() {
+    /** 等待 FFmpeg 连入（轮询进程存活，设备打开失败时立即报错而不是干等 10 秒）。 */
+    private void acceptLoop(Process process, ServerSocket ss) {
         try {
             log("[预览] 等待 FFmpeg 连接…");
-            clientSocket = serverSocket.accept();
-            activeClientSocket = clientSocket;
-            clientSocket.setSoTimeout(15_000);
-            clientSocket.setTcpNoDelay(true);
-            clientSocket.setReceiveBufferSize(256 * 1024);
+            ss.setSoTimeout(250);
+            Socket sock = null;
+            long deadline = System.currentTimeMillis() + 10_000;
+            while (running.get() && System.currentTimeMillis() < deadline) {
+                if (!process.isAlive()) {
+                    waitForErrorLine(200);
+                    String reason = lastErrorLine.isBlank()
+                            ? "FFmpeg 已退出" : lastErrorLine;
+                    throw new IOException(reason);
+                }
+                try {
+                    sock = ss.accept();
+                    break;
+                } catch (java.net.SocketTimeoutException ignored) {
+                    // 继续检查进程是否存活
+                }
+            }
+            if (sock == null) {
+                throw new IOException("等待摄像头画面超时");
+            }
+            final Socket accepted = sock;
+            configureClient(accepted);
             log("[预览] 已连接，开始接收画面");
-            readThread = new Thread(() -> readFrames(clientSocket), "camera-preview-read");
+            readThread = new Thread(() -> readFrames(accepted), "camera-preview-read");
             readThread.setDaemon(true);
             readThread.start();
         } catch (IOException e) {
-            if (running.getAndSet(false)) {
-                log("[预览] 连接失败：" + e.getMessage());
+            boolean wasRunning = running.getAndSet(false);
+            if (wasRunning) {
+                log("[预览] 摄像头打开失败：" + e.getMessage());
                 synchronized (decodeLock) {
                     decodeLock.notifyAll();
                 }
-                closeQuietly(serverSocket);
-                Process p = ffmpegProcess;
-                ffmpegProcess = null;
-                activeFfmpegProcess = null;
+            }
+            closeQuietly(ss);
+            Process p = ffmpegProcess;
+            ffmpegProcess = null;
+            activeFfmpegProcess = null;
+            synchronized (DEVICE_HANDOVER_LOCK) {
+                if (sharedProcess == p) {
+                    sharedProcess = null;
+                }
                 ProcessCleanup.terminateNow(p, 1000);
             }
         }
+    }
+
+    /** 为已接受的客户端 socket 配置读超时与缓冲区。 */
+    private void configureClient(Socket sock) throws IOException {
+        clientSocket = sock;
+        activeClientSocket = sock;
+        sock.setSoTimeout(15_000);
+        sock.setTcpNoDelay(true);
+        sock.setReceiveBufferSize(256 * 1024);
+    }
+
+    /**
+     * 启动后在短时间内等待 FFmpeg 连入；若进程提前退出（典型是摄像头被占用/打不开）
+     * 返回 null，由调用方读取错误并决定是否重试。
+     */
+    private Socket awaitConnectionOrExit(Process process, ServerSocket ss, long timeoutMs) {
+        if (ss == null) {
+            return null;
+        }
+        try {
+            ss.setSoTimeout(200);
+            long deadline = System.currentTimeMillis() + timeoutMs;
+            while (System.currentTimeMillis() < deadline) {
+                if (!process.isAlive()) {
+                    return null;
+                }
+                try {
+                    return ss.accept();
+                } catch (java.net.SocketTimeoutException ignored) {
+                    // 继续等待并检查进程
+                }
+            }
+        } catch (IOException ignored) {
+        }
+        return null;
     }
 
     /**
@@ -371,6 +529,16 @@ public class FfmpegCameraPreview {
                 decodeLock.notifyAll();
             }
             closeQuietly(socket);
+            // 流已结束但进程还活着：兜底结束它，防止残留 ffmpeg 占着摄像头
+            Process p = ffmpegProcess;
+            if (p != null && p.isAlive()) {
+                synchronized (DEVICE_HANDOVER_LOCK) {
+                    if (sharedProcess == p) {
+                        sharedProcess = null;
+                    }
+                    ProcessCleanup.terminateNow(p, 1000);
+                }
+            }
         }
     }
 
@@ -416,7 +584,7 @@ public class FfmpegCameraPreview {
         }
     }
 
-    /** 把 FFmpeg 的 stderr 读掉，防止管道阻塞。 */
+    /** 把 FFmpeg 的 stderr 读掉，防止管道阻塞；同时记录最近一条错误原因。 */
     private void startLogDrain(Process process) {
         Thread t = new Thread(() -> {
             try (var r = new java.io.BufferedReader(new java.io.InputStreamReader(
@@ -424,6 +592,9 @@ public class FfmpegCameraPreview {
                 String line;
                 while ((line = r.readLine()) != null) {
                     if (!line.isBlank()) {
+                        if (looksLikeError(line)) {
+                            lastErrorLine = line.trim();
+                        }
                         log("[预览/ffmpeg] " + line);
                     }
                 }
@@ -432,6 +603,53 @@ public class FfmpegCameraPreview {
         }, "camera-preview-log");
         t.setDaemon(true);
         t.start();
+    }
+
+    private boolean looksLikeError(String line) {
+        String l = line.toLowerCase(java.util.Locale.ROOT);
+        return l.contains("error") || l.contains("failed") || l.contains("unable")
+                || l.contains("bind") || l.contains("busy") || l.contains("cannot")
+                || l.contains("could not") || l.contains("no such")
+                || l.contains("invalid") || l.contains("denied");
+    }
+
+    private boolean isBusyError(String message) {
+        if (message == null) {
+            return false;
+        }
+        String l = message.toLowerCase(java.util.Locale.ROOT);
+        return l.contains("unable to bindtoobject")
+                || l.contains("device or resource busy")
+                || l.contains("already in use")
+                || l.contains("device busy")
+                || l.contains("error opening input")
+                || l.contains("could not open")
+                || l.contains("cannot open video device")
+                || l.contains("could not find video device")
+                || l.contains("i/o error");
+    }
+
+    private void waitForErrorLine(long millis) {
+        long deadline = System.currentTimeMillis() + millis;
+        while (lastErrorLine.isBlank() && System.currentTimeMillis() < deadline) {
+            sleepQuietly(25);
+        }
+    }
+
+    private static void sleepQuietly(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static void joinQuietly(Thread t, long millis) {
+        try {
+            t.join(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private void closeQuietly(AutoCloseable c) {

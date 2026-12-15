@@ -73,6 +73,9 @@ public final class Diagnostics {
                 line(sb, "  当前使用", "摄像头=" + FfmpegService.effectiveCameraDevice()
                         + " · 麦克风=" + (AppConfig.hasMicConfigured()
                             ? FfmpegService.effectiveMicDevice() : "<未启用>"));
+                if (AppConfig.isWindows()) {
+                    line(sb, "  摄像头权限", CameraPermission.describe());
+                }
             }
         } catch (Throwable t) {
             line(sb, "  ", "探测失败：" + t.getMessage());

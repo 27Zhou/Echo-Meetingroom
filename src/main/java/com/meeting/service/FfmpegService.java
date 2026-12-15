@@ -607,10 +607,32 @@ public class FfmpegService {
               .append("\n  → 暂时没有麦克风时：先点「共享屏幕」，再开始录制，即可只录屏幕。");
         }
         if (enableCamera && lower.contains("unable to bindtoobject")) {
-            sb.append("\n\n【诊断】摄像头能枚举到但绑定失败（可能被其它程序占用，或驱动/物理开关限制）。")
-              .append("\n  → 关闭可能占用摄像头的程序（微信/QQ/OBS/浏览器标签页），并检查机身摄像头开关。");
+            sb.append("\n\n【诊断】摄像头能枚举到但绑定失败（可能被其它程序占用，或系统未授予摄像头权限）。")
+              .append("\n  → 关闭可能占用摄像头的程序（微信/QQ/OBS/浏览器标签页），并检查机身摄像头开关。")
+              .append("\n  → 打开 Windows 设置 > 隐私和安全性 > 相机，开启「摄像头访问」和「允许桌面应用访问你的相机」。")
+              .append("\n  → 也可以直接运行：ms-settings:privacy-webcam")
+              .append("\n  → 当前权限状态：").append(CameraPermission.describe());
+            String javaHome = System.getProperty("java.home", "");
+            if (!javaHome.isEmpty() && !isAsciiText(javaHome)) {
+                sb.append("\n  → 当前 Java 位于中文路径：").append(javaHome)
+                  .append("\n    新版 Windows 会拒绝中文路径下的 Java 启动的 ffmpeg 访问摄像头，")
+                  .append("\n    请用 start-windows.ps1 启动（会自动改用英文路径 JDK）。");
+            }
         }
         return sb.toString();
+    }
+
+    /** 文本是否全为 ASCII 字符。 */
+    private static boolean isAsciiText(String s) {
+        if (s == null) {
+            return true;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) > 127) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -800,6 +822,7 @@ public class FfmpegService {
         String[] lines = output.split("\\R");
         DeviceEntry firstUsable = null;
         DeviceEntry fallbackMic = null;
+        DeviceEntry noneFallback = null;
 
         for (int i = 0; i < lines.length; i++) {
             java.util.regex.Matcher m = devPat.matcher(lines[i]);
@@ -807,9 +830,6 @@ public class FfmpegService {
                 continue;
             }
             String tags = m.group(2).toLowerCase(java.util.Locale.ROOT);
-            if (!tags.contains(kind)) {
-                continue;
-            }
             String name = m.group(1).trim();
             if (name.isEmpty()) {
                 continue;
@@ -820,6 +840,15 @@ public class FfmpegService {
                 if (am.find()) {
                     alt = am.group(1).trim();
                 }
+            }
+            if (!tags.contains(kind)) {
+                // FFmpeg 8+/9 在设备被其它程序占用、无法 BindToObject 时输出 (none)。
+                // 该设备很可能仍是可用摄像头，保留为候选，避免占用时误判“没有摄像头”。
+                if ("video".equals(kind) && !tags.contains("audio")
+                        && !tags.contains("video") && noneFallback == null) {
+                    noneFallback = new DeviceEntry(name, alt);
+                }
+                continue;
             }
             DeviceEntry entry = new DeviceEntry(name, alt);
             if (firstUsable == null) {
@@ -836,7 +865,13 @@ public class FfmpegService {
                 return entry;
             }
         }
-        return fallbackMic != null ? fallbackMic : firstUsable;
+        if (fallbackMic != null) {
+            return fallbackMic;
+        }
+        if (firstUsable != null) {
+            return firstUsable;
+        }
+        return "video".equals(kind) ? noneFallback : null;
     }
 
     private boolean isPhysicalMicrophone(String name) {
@@ -905,6 +940,23 @@ public class FfmpegService {
                                       Path videoFile, Path audioFile, String audioFormat,
                                       boolean includeScreenShare,
                                       Consumer<String> logSink) throws IOException {
+        return tryStart(mode, title, videoFile, audioFile, audioFormat,
+                includeScreenShare, logSink, 0);
+    }
+
+    /**
+     * 录制启动实现（带「设备被占用」自动重试）。
+     * <p>
+     * Windows DirectShow 摄像头是独占设备：预览进程刚退出、或上一次录制降级尝试的进程
+     * 刚被强杀时，驱动可能还需要几十到几百毫秒才释放句柄，立刻再打开就会报
+     * {@code Unable to BindToObject / device or resource busy}。这里在判定为占用类错误时
+     * 清理本项目残留 ffmpeg 进程并短暂等待后重试，避免用户看到偶发的“被占用”。
+     */
+    private RecordingSession tryStart(CaptureMode mode, String title,
+                                      Path videoFile, Path audioFile, String audioFormat,
+                                      boolean includeScreenShare,
+                                      Consumer<String> logSink,
+                                      int busyRetry) throws IOException {
         List<String> cmd = buildCommand(mode, videoFile, audioFile, audioFormat,
                 includeScreenShare);
         log(logSink, "[FFmpeg] " + String.join(" ", cmd));
@@ -949,10 +1001,25 @@ public class FfmpegService {
         while (System.currentTimeMillis() < deadline) {
             // 1) 快速失败：设备打不开
             if (fatalError.get()) {
+                String fatal = fatalLine.get();
                 activeProcesses.remove(process);
                 ProcessCleanup.terminateNow(process, 1500);
                 cleanupFiles(videoFile, audioFile);
-                throw new IOException("设备不可用：" + fatalLine.get());
+                if (busyRetry < 2 && isBusyError(fatal)) {
+                    log(logSink, "[重试] 摄像头/麦克风可能仍被占用，清理残留采集进程后重试"
+                            + "（第 " + (busyRetry + 1) + " 次）…");
+                    if (AppConfig.isWindowsFfmpeg()) {
+                        ProcessCleanup.sweepWindowsOrphans();
+                    }
+                    try {
+                        Thread.sleep(350L * (busyRetry + 1));
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return tryStart(mode, title, videoFile, audioFile, audioFormat,
+                            includeScreenShare, logSink, busyRetry + 1);
+                }
+                throw new IOException("设备不可用：" + fatal);
             }
             // 2) 进程已退出 → 失败
             if (!process.isAlive()) {
@@ -1013,7 +1080,28 @@ public class FfmpegService {
                 || l.contains("no such device")
                 || l.contains("device or resource busy")
                 || l.contains("already in use")
+                || l.contains("unable to bindtoobject")
+                || l.contains("error opening input file")
                 || l.contains("invalid argument");
+    }
+
+    /** 是否是「设备被其它进程/上一次采集占用」这一类可重试错误。 */
+    private boolean isBusyError(String message) {
+        if (message == null) {
+            return false;
+        }
+        String l = message.toLowerCase(java.util.Locale.ROOT);
+        return l.contains("unable to bindtoobject")
+                || l.contains("device or resource busy")
+                || l.contains("already in use")
+                || l.contains("device is in use")
+                || l.contains("device busy")
+                || l.contains("could not renderstream")
+                || l.contains("could not run graph")
+                || l.contains("error opening input")
+                || l.contains("i/o error")
+                || l.contains("未能打开设备")
+                || l.contains("未产生任何数据");
     }
 
     /** 清理未成功启动时生成的空文件。 */

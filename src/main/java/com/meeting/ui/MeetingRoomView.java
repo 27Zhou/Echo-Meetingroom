@@ -3,6 +3,7 @@ package com.meeting.ui;
 import com.meeting.config.AppConfig;
 import com.meeting.dao.MeetingDao;
 import com.meeting.model.User;
+import com.meeting.service.CameraPermission;
 import com.meeting.service.FfmpegCameraPreview;
 import com.meeting.service.FfmpegService;
 import com.meeting.service.JavaSoundRecorder;
@@ -184,6 +185,10 @@ public class MeetingRoomView extends BorderPane {
     /** 预览是否已就绪（收到第一帧）。 */
     private volatile boolean previewActive = false;
     private final Object cameraPreviewLock = new Object();
+    /** 摄像头权限申请弹窗是否已提示，避免每次失败都弹（用户重新开启摄像头或成功出帧后复位）。 */
+    private final AtomicBoolean cameraPermissionPrompted = new AtomicBoolean(false);
+    /** 上次弹出摄像头权限申请的时间，防止同一轮失败集中触发多次弹窗。 */
+    private volatile long lastCameraPermissionPromptAt = 0L;
 
     /**
      * 视图是否已进入关闭流程。
@@ -294,19 +299,29 @@ public class MeetingRoomView extends BorderPane {
                 if (disposing) {
                     return;
                 }
-                boolean hasVideo = p == null || !p.detected() || p.hasVideo();
+                // FFmpeg 8+/9 的 -list_devices 会实际尝试绑定设备来判定类型：
+                // 摄像头被其它程序占用时会输出 (none)，不能据此直接判定“没有摄像头”，
+                // 否则进入会议时会把摄像头永久关闭，看起来就像“摄像头被占用/不可用”。
+                boolean videoUncertain = p != null && p.detected() && !p.hasVideo()
+                        && !p.unusableDevices().isEmpty();
+                boolean hasVideo = p == null || !p.detected() || p.hasVideo() || videoUncertain;
                 boolean ffmpegAudio = p == null || !p.detected() || p.hasAudio();
                 // FFmpeg 看不到声卡时，Java Sound 仍可能访问系统录音端点（本机就是这样）
                 boolean javaAudio = !ffmpegAudio && AppConfig.hasMicConfigured()
                         && JavaSoundRecorder.isAvailable();
                 boolean hasAudio = ffmpegAudio || javaAudio;
                 System.out.println("[设备探测] detected=" + (p != null && p.detected())
-                        + " video=" + hasVideo + " ffmpegAudio=" + ffmpegAudio
+                        + " video=" + hasVideo + " videoUncertain=" + videoUncertain
+                        + " ffmpegAudio=" + ffmpegAudio
                         + " javaAudio=" + javaAudio + " hasMicConfigured=" + AppConfig.hasMicConfigured()
                         + " javaSoundAvailable=" + JavaSoundRecorder.isAvailable());
                 cameraAvailable = hasVideo;
                 micAvailable = hasAudio;
                 boolean changed = false;
+                if (videoUncertain) {
+                    appendChatOnFxThread("系统",
+                            "摄像头当前可能被其它程序占用，将自动重试打开；如持续失败请关闭占用摄像头的程序。");
+                }
                 if (!hasVideo && camOn) {
                     camOn = false;
                     changed = true;
@@ -355,7 +370,10 @@ public class MeetingRoomView extends BorderPane {
                 if (disposing) {
                     return;
                 }
-                boolean okVideo = p == null || !p.detected() || p.hasVideo();
+                // 同 startDeviceProbe：枚举到 (none) 只表示暂时无法绑定（可能被占用），
+                // 仍允许开启并交给预览/录制自动重试打开。
+                boolean okVideo = p == null || !p.detected() || p.hasVideo()
+                        || !p.unusableDevices().isEmpty();
                 boolean okAudio = p == null || !p.detected() || p.hasAudio()
                         || (AppConfig.hasMicConfigured() && JavaSoundRecorder.isAvailable());
                 cameraAvailable = okVideo;
@@ -1286,10 +1304,13 @@ public class MeetingRoomView extends BorderPane {
             }
         });
     }
-
     private void restartCameraPreview() {
         previewActive = false;
         Thread restart = new Thread(() -> {
+            if (AppConfig.isWindowsFfmpeg() && CameraPermission.isDenied()) {
+                maybePromptCameraPermission("系统当前禁止桌面应用访问摄像头");
+                return;
+            }
             synchronized (cameraPreviewLock) {
                 if (disposing || !camOn || startingRecording || session != null
                         || savingRecording) {
@@ -1314,6 +1335,7 @@ public class MeetingRoomView extends BorderPane {
                         updateCanvasPlaceholder();
                         appendChat("系统", "恢复摄像头预览失败：" + firstLine(msg));
                     });
+                    maybePromptCameraPermission(msg);
                 }
             }
         }, "camera-preview-restart");
@@ -1369,9 +1391,11 @@ public class MeetingRoomView extends BorderPane {
         if (cameraPreview.isRunning()) {
             return;
         }
-        if (!AppConfig.hasCameraConfigured()) {
-            appendChat("系统", "未检测到摄像头。");
+        // Windows 桌面应用访问摄像头需先获得系统隐私授权；被拒绝时先发起权限申请。
+        if (AppConfig.isWindowsFfmpeg() && CameraPermission.isDenied()) {
+            appendChat("系统", "系统当前禁止桌面应用访问摄像头，正在申请摄像头权限…");
             updateCanvasPlaceholder();
+            maybePromptCameraPermission("系统未授予摄像头权限");
             return;
         }
         if (!sharing && !previewActive) {
@@ -1400,6 +1424,7 @@ public class MeetingRoomView extends BorderPane {
                         updateCanvasPlaceholder();
                         appendChat("系统", "摄像头启动失败：" + firstLine(msg));
                     });
+                    maybePromptCameraPermission(msg);
                 }
             }
         }, "camera-preview-start");
@@ -1407,11 +1432,105 @@ public class MeetingRoomView extends BorderPane {
         t.start();
     }
 
+    /**
+     * 摄像头打开失败/权限被拒时，向用户发起摄像头权限申请（节流，避免重复弹窗）。
+     * <p>
+     * 可在任意线程调用；对话框在 FX 线程弹出。同一轮失败只弹一次，
+     * 用户重新打开摄像头或成功收到画面后复位。
+     */
+    private void maybePromptCameraPermission(String reason) {
+        if (disposing || !camOn) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now - lastCameraPermissionPromptAt < 1500L) {
+            return;
+        }
+        if (!cameraPermissionPrompted.compareAndSet(false, true)) {
+            return;
+        }
+        lastCameraPermissionPromptAt = now;
+        Platform.runLater(() -> {
+            if (disposing || !camOn) {
+                return;
+            }
+            promptCameraPermission(reason);
+        });
+    }
+
+    /** 弹出摄像头权限申请对话框（必须在 FX 线程调用）。 */
+    private void promptCameraPermission(String reason) {
+        CameraPermission.Status status = CameraPermission.check();
+        boolean allowed = status == CameraPermission.Status.ALLOWED;
+        Alert alert = new Alert(Alert.AlertType.CONFIRMATION);
+        alert.setTitle("摄像头权限申请");
+        alert.setHeaderText("EchoMeetingRoom 申请访问您的摄像头");
+
+        StringBuilder text = new StringBuilder();
+        if (status == CameraPermission.Status.DENIED) {
+            text.append("系统当前未允许桌面应用访问摄像头。\n")
+                    .append("摄像头预览、录制与回看都需要此权限。\n\n");
+        } else {
+            text.append("摄像头未能打开");
+            if (reason != null && !reason.isBlank()) {
+                text.append("：").append(firstLine(reason));
+            }
+            text.append("\n\n");
+            if (allowed) {
+                text.append("系统权限已开启，失败通常是摄像头正被其它程序占用")
+                        .append("（微信 / QQ / OBS / 浏览器等），请先关闭它们再重试。\n\n");
+            } else {
+                text.append("也可能是 Windows 摄像头权限未开启。\n\n");
+            }
+        }
+        text.append("当前权限状态：").append(CameraPermission.describe()).append("\n\n")
+                .append("「允许并开启」会为本应用开启系统摄像头权限；若写入失败将自动打开 Windows 摄像头隐私设置页。");
+        alert.setContentText(text.toString());
+        alert.getDialogPane().setPrefWidth(560);
+
+        ButtonType primary = new ButtonType(
+                allowed ? "重试打开摄像头" : "允许并开启", ButtonBar.ButtonData.OK_DONE);
+        ButtonType settings = new ButtonType("打开系统权限设置", ButtonBar.ButtonData.LEFT);
+        ButtonType cancel = new ButtonType("暂不", ButtonBar.ButtonData.CANCEL_CLOSE);
+        alert.getButtonTypes().setAll(primary, settings, cancel);
+
+        java.util.Optional<ButtonType> chosen = DialogUtil.show(this, alert);
+        if (disposing || chosen.isEmpty() || chosen.get() == cancel) {
+            return;
+        }
+        if (chosen.get() == settings) {
+            boolean opened = CameraPermission.openSettings();
+            appendChat("系统", opened
+                    ? "已打开 Windows 摄像头隐私设置，请开启「摄像头访问」与「允许桌面应用访问你的相机」，"
+                      + "然后点击摄像头开关重新开启。"
+                    : "无法自动打开系统设置，请手动进入：设置 > 隐私和安全性 > 相机，"
+                      + "允许桌面应用访问摄像头后点击摄像头开关重试。");
+            return;
+        }
+
+        // 「允许并开启」/「重试打开摄像头」
+        if (!allowed) {
+            boolean granted = CameraPermission.grantForCurrentUser();
+            if (!granted) {
+                CameraPermission.openSettings();
+                appendChat("系统", "无法自动开启摄像头权限（可能被系统策略锁定），已打开 Windows 摄像头隐私设置，"
+                        + "请手动允许后点击摄像头开关重试。");
+                return;
+            }
+            appendChat("系统", "已开启摄像头权限，正在重新打开摄像头…");
+        } else {
+            appendChat("系统", "正在重试打开摄像头…");
+        }
+        startCameraPreview();
+    }
+
     /** 收到一帧画面（后台线程）→ 合并最新帧并在 FX 线程贴图（防止积压）。 */
     private void onPreviewFrame(BufferedImage frame) {
         if (disposing || !camOn || frame == null) {
             return;
         }
+        // 出帧说明摄像头已成功打开（权限正常），允许下次失败时再次发起权限申请
+        cameraPermissionPrompted.set(false);
         if (sharing) {
             schedulePipFrame(frame);
         } else {
@@ -1485,10 +1604,24 @@ public class MeetingRoomView extends BorderPane {
     }
 
     private void onPreviewLog(String line) {
-        // 预览日志量大且价值低，只在有明显错误时提示到聊天区
-        if (line != null && (line.contains("error") || line.contains("Error")
-                || line.contains("failed") || line.contains("No such"))) {
+        if (line == null) {
+            return;
+        }
+        // 预览日志量大且价值低，只在有明显错误/占用提示时显示到聊天区
+        if (line.contains("error") || line.contains("Error")
+                || line.contains("failed") || line.contains("Failed")
+                || line.contains("No such") || line.contains("Bind")
+                || line.contains("busy") || line.contains("占用")
+                || line.contains("摄像头")) {
             appendChat("系统", line);
+        }
+        // 摄像头打开失败（权限被拒/被占用/驱动异常）→ 发起摄像头权限申请
+        String lower = line.toLowerCase(java.util.Locale.ROOT);
+        if (line.contains("摄像头打开失败") || line.contains("启动失败")
+                || lower.contains("bindtoobject")
+                || lower.contains("access is denied")
+                || lower.contains("permission denied")) {
+            maybePromptCameraPermission(line);
         }
     }
 
@@ -1654,6 +1787,14 @@ public class MeetingRoomView extends BorderPane {
             return;
         }
         final boolean useScreen = sharing && screenShareReady;
+        // Windows 摄像头权限被拒时，录制前先发起权限申请
+        if (useCam && AppConfig.isWindowsFfmpeg() && CameraPermission.isDenied()) {
+            startingRecording = false;
+            refreshControlBarVisuals();
+            appendChat("系统", "系统当前禁止桌面应用访问摄像头，正在申请摄像头权限…");
+            maybePromptCameraPermission("系统未授予摄像头权限");
+            return;
+        }
         if (!useCam && !useMic && !useScreen) {
             startingRecording = false;
             refreshControlBarVisuals();
@@ -2252,6 +2393,9 @@ public class MeetingRoomView extends BorderPane {
         if (!camOn && !cameraAvailable) {
             appendChat("系统", "未检测到可用的摄像头设备，正在重新检测…");
             reprobeDevices(true, false);
+            // 重新开启摄像头时允许再次弹出权限申请
+            cameraPermissionPrompted.set(false);
+            lastCameraPermissionPromptAt = 0L;
             return;
         }
         camOn = !camOn;
